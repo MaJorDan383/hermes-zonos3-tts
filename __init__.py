@@ -1556,6 +1556,34 @@ class EngineSupervisor:
         self._collector_cache = (now, verdict)
         return verdict
 
+    def _peer_holds_engine(self, pid: int) -> bool:
+        """True when another live process has a lease on the running engine.
+
+        Each host publishes ``_engine_state.<pid>.json`` with its own lease count.
+        A peer reporting ``tts_leased >= 1`` is mid-sentence, so an idle-stop here
+        must not pull the engine out from under it. Our own record is ignored --
+        this method is called *by* that process, and its own lease is precisely the
+        state where stopping is correct.
+        """
+        import glob
+
+        me = os.getpid()
+        for path in glob.glob(str(self._request_dir() / "_engine_state.*.json")):
+            try:
+                data = json.loads(Path(path).read_text(encoding="utf-8"))
+            except Exception:  # noqa: BLE001 - a torn file is not evidence
+                continue
+            holder = data.get("agent_pid")
+            if not isinstance(holder, int) or holder == me:
+                continue
+            try:
+                leased = int(data.get("tts_leased") or 0)
+            except (TypeError, ValueError):
+                continue
+            if leased > 0 and _pid_running(holder) and data.get("pid") == pid:
+                return True
+        return False
+
     def _claim_ownership(self) -> None:
         """Take over collection of an adopted engine this process can stop."""
         try:
@@ -1651,6 +1679,30 @@ class EngineSupervisor:
                 pids = [pid for pid, _parent in _engine_processes(name)]
                 for pid in pids:
                     if pid == os.getpid():
+                        continue
+                    # A peer can adopt this engine between the ownership read
+                    # above and this kill (observed: A adopted pid 27828 at
+                    # 22:54:01, B killed it as "orphan" at 22:54:06, leaving the
+                    # chip reporting "unloaded" with no engine at all).
+                    #
+                    # Re-reading the owner FILE cannot arbitrate that: an adopted
+                    # engine's recorded owner is never its OS parent, so
+                    # _engine_owner_pid() reports every adoption as a stale claim
+                    # and returns None -- the re-check would always pass.
+                    #
+                    # A listening port alone is NOT a refusal either: this method
+                    # exists to stop an idle engine, and an idle engine still
+                    # answers /v2/health. Gating on health disabled the whole
+                    # idle-unload feature (caught by the suite's "engine unloaded
+                    # on its own").
+                    #
+                    # The real discriminator is whether another process is using
+                    # it. Our own lease means we want it gone; a PEER's lease means
+                    # killing it would cut someone's sentence mid-air.
+                    if self._peer_holds_engine(pid):
+                        logger.info(
+                            "zonos3-tts: not stopping engine pid %d — a peer is "
+                            "using it", pid)
                         continue
                     try:
                         subprocess.run(
