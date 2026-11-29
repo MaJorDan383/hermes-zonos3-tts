@@ -59,6 +59,27 @@ def check(name, cond, detail=""):
     if not cond:
         fails.append(name)
 
+print("== symbols are not spoken as names ==")
+# The engine (and the model with normalization off) verbalizes punctuation:
+# "2*8" -> "two asterisk eight", "a_b" -> "a underscore b". A spoken reply must
+# not do that; "/" is the exception, because "slash" is how a path should read.
+_strip = m._strip_symbol_names
+check("asterisk dropped", "*args" not in _strip("Use *args") and "*" not in _strip("Use *args"),
+      _strip("Use *args"))
+check("underscore becomes a word break", _strip("snake_case_name") == "snake case name",
+      _strip("snake_case_name"))
+check("hash and pipe dropped", _strip("tag #1 and a | b") == "tag 1 and a b",
+      _strip("tag #1 and a | b"))
+check("slash is kept for the engine to say", _strip("Path C:/Users/Me") == "Path C:/Users/Me",
+      _strip("Path C:/Users/Me"))
+check("money and percent survive", _strip("Cost is $5.32 and 50%") == "Cost is $5.32 and 50%",
+      _strip("Cost is $5.32 and 50%"))
+check("arithmetic keeps its signs", _strip("3 + 4 = 7") == "3 + 4 = 7", _strip("3 + 4 = 7"))
+check("a standalone sign is dropped", _strip("a + b") == "a b", _strip("a + b"))
+check("a URL is not spelled out", _strip("See https://x/a?b=1 now.") == "See now.",
+      _strip("See https://x/a?b=1 now."))
+check("symbol-only text is left alone", _strip("***") == "***", _strip("***"))
+
 RUNTIME = Path(r"C:\Users\MaJor\Github\ZONOS3-Mini\servers\ggml\build-cuda")
 
 def supervisor(**kw):
@@ -136,6 +157,63 @@ try:
         check("modulated tone is not speechless", _sv._looks_like_speech(_speechy.astype(np.float32)))
 finally:
     pass
+
+print("\n== silero vad ==")
+_vad_det = _sv.SenseVoiceEmotion()
+_vad_path = Path(_vad_det.vad_model_path)
+if _vad_path.is_file():
+    try:
+        _v = _sv.SileroVAD(_vad_path)
+        _tr, _sg = _v.trim(np.zeros(16000))
+        check("vad: digital silence -> no speech", _tr is None and _sg == [],
+              f"{len(_sg)} seg")
+        _rng = np.random.default_rng(7)
+        _noise = (_rng.standard_normal(32000) * 0.01).astype(np.float32)
+        _tr, _sg = _v.trim(_noise)
+        check("vad: white noise -> no speech", _tr is None, f"{len(_sg)} seg")
+
+        # Speech-shaped harmonics the VAD must keep, trimming the silence around.
+        _t = np.arange(16000 * 2) / 16000
+        _voice = np.zeros(16000 * 2, dtype=np.float32)
+        for _f, _a in ((180, 0.5), (360, 0.25), (700, 0.15)):
+            _voice += (_a * np.sin(2 * np.pi * _f * _t)).astype(np.float32)
+        _voice *= ((_t % 0.5) < 0.35).astype(np.float32) * 0.4
+        _tr, _sg = _v.trim(_voice)
+        check("vad: speech-shaped signal found and trimmed",
+              _tr is not None and len(_sg) >= 1 and len(_tr) < len(_voice),
+              f"{len(_sg)} seg, {0 if _tr is None else len(_tr)} of {len(_voice)}")
+
+        # Gate integration: silence is no_speech with the VAD on.
+        _f = _write_wav(np.zeros(16000))
+        try:
+            _r = _vad_det.recognise(_f)
+        finally:
+            os.unlink(_f)
+        check("vad: recognise(silence) -> no_speech",
+              _r.no_speech and not _r.text, f"no_speech={_r.no_speech}")
+
+        # A missing model must fall back to the heuristic, never fail.
+        _fb = _sv.SenseVoiceEmotion(
+            vad_model_path=str(_vad_path.with_name("definitely-missing.onnx")))
+        _tr, _info = _fb._filter_samples(np.zeros(16000))
+        check("vad: missing model falls back to the heuristic", _info is None)
+
+        # A sub-500 ms one-word clip is rescued from the segmenter's context floor.
+        _t2 = np.arange(int(0.18 * 16000)) / 16000
+        _short = (0.3 * np.sin(2 * np.pi * 180 * _t2)
+                  * np.exp(-((_t2 % 0.5) ** 2) / 0.02)).astype(np.float32)
+        _tr, _info = _vad_det._filter_samples(_short)
+        check("vad: short clip rescued, not eaten",
+              _tr is not None and bool((_info or {}).get("rescued")), str(_info))
+
+        # The warm decode must be able to bypass the gate or it never warms.
+        import inspect as _inspect
+        _sig = _inspect.signature(_sv._OnnxBackend.recognise)
+        check("vad: warm decode can bypass the gate", "skip_gate" in _sig.parameters)
+    except Exception as _e:  # noqa: BLE001 - a broken VAD must be visible as a fail
+        check("vad suite ran", False, f"{type(_e).__name__}: {_e}")
+else:
+    print("  SKIP  silero vad model missing:", _vad_path)
 
 print("\n== buffered synthesis ==")
 out = Path(os.environ["TMPDIR"]) / "zreg_out.wav"

@@ -331,12 +331,51 @@ and `voice_emotion_state` (read the pending affect).
 | `sensevoice_model_dir` | auto | Override the ONNX model directory |
 | `sensevoice_engine` | `onnx` | `onnx` (no deps, reports intensity) or `sherpa` (needs `sherpa-onnx`, label only) |
 | `sensevoice_threads` | `2` | Decoding threads; 2 measured fastest on this i7-12700K |
+| `vad_enabled` | `true` | Silero VAD trims silence and gates out non-speech before recognition |
+| `vad_model_path` | auto | Override the Silero ONNX model (default `<sensevoice_model_dir>/../silero/silero_vad.onnx`) |
+| `vad_threshold` | `0.5` | Speech probability that opens a segment |
+| `vad_min_speech_ms` | `100` | Drop segments shorter than this (noise blips) |
+| `vad_min_silence_ms` | `300` | Pause length that closes a segment |
+| `vad_speech_pad_ms` | `100` | Silence kept around each kept segment |
 | `stt_enabled` | `false` | Register the `sensevoice` STT provider (set `stt.provider: sensevoice` to use it) |
 | `seam_smoothing` | `true` | Trim per-sentence edge padding and match chunk levels before playback |
 | `level_match` | `true` | Bring each chunk to the loudest chunk's RMS (capped ±6 dB) |
 | `seam_lead_ms` | `40` | Natural silence kept before each chunk's onset |
 | `seam_tail_ms` | `20` | Natural silence kept after each chunk's end |
 | `fade_out_ms` | `null` (engine: 40) | Engine tail declick; affects only the last ~20-50 ms |
+
+#### The VAD filter
+
+SenseVoice is a CTC model with no "no speech" output: fed a muted mic it emits one
+confident token (`我.`), which would become a user turn. The original guard was a
+two-statistic heuristic (`_looks_like_speech`: frame-level level range plus
+spectral flatness). That heuristic is still the fallback, but the default path is
+now a real **Silero VAD** — `silero_vad.onnx`, the 1.8 MB streaming export that
+sits beside the SenseVoice weights.
+
+The filter runs before the recogniser, in-process, on CPU:
+
+- **Gates** — a clip whose speech probability never reaches `vad_threshold` is
+  returned as `no_speech` and never decoded.
+- **Trims** — speech segments (padded by `vad_speech_pad_ms`) are concatenated, so
+  the recogniser sees only speech. Dead air no longer costs decode time or lets
+  the CTC head wander.
+
+Measured on this host: digital silence and two white-noise floors peak at
+0.04–0.20, a pure tone at 0.04, and real speech at 0.999; a 4.1 s clip padded
+with 2.2 s of silence trims to 2.0 s and transcribes word-identically.
+
+It is **fail-open**: a missing model, a bad ONNX session or an inference bug logs
+once, sets `vad.last_error`, and falls back to the heuristic for that call, so
+enabling it can never make transcription stop working. A sub-500 ms one-word clip
+that falls below the segmenter's context floor is rescued by the heuristic rather
+than eaten. `/status` and the chip payload report `vad.enabled`, `vad.available`,
+`vad.loaded` and `vad.last_error`.
+
+Like the SenseVoice weights, the model is a reference, not a copy: it loads from
+`~/.dsh/speech-to-text/sensevoice/models/silero/silero_vad.onnx` by default. Point
+`vad_model_path` elsewhere to use a different export, or set `vad_enabled: false`
+to use only the heuristic.
 
 ### Emotion: what SenseVoice actually gives you
 
@@ -822,6 +861,23 @@ automatically for bundled voices; a reference-clip voice skips the range control
 Still useful if you ever want it back: the engine attenuates by
 `headroom_db: 3` on every request, so `request_options: {"headroom_db": 0}`
 recovers that 3 dB for free with no post-processing.
+
+### Spoken text: symbols are never spelled out
+
+Both the engine's normalizer (`text_normalization`, on by default) and the model
+itself speak punctuation by name: `2*8` becomes "two asterisk eight",
+`snake_case` "snake underscore case", `a | b` "a vertical bar b". Assistant
+replies carry those characters as markdown and code residue, so a prosaic answer
+used to spell them out. `_strip_symbol_names()` runs on every request before it
+reaches the engine and replaces the noise characters with a space (a space, not
+nothing, so `snake_case` reads as two words).
+
+**"/" is kept** — it is the one symbol whose name belongs in speech, because a
+path or a slash command should read "slash". Signs that mean something next to a
+number stay too (`$5.32`, `50%`, `3 + 4` keep their spoken form); a standalone
+`+`/`=`/`%` is noise and is dropped. Whole URLs are removed rather than read as
+"h t t p s colon slash slash … question mark". Text that is nothing but symbols
+is passed through unchanged so the request never becomes empty.
 
 ### Long text: chunked, because the engine truncates and then crashes
 

@@ -506,6 +506,66 @@ def wav_peak(raw: bytes) -> int:
     return max((abs(x) for x in _samples(raw)), default=0)
 
 
+# ── spoken-form cleanup ────────────────────────────────────────────────
+# The engine's text normalizer (zyphra-textnorm, `text_normalization: true` by
+# default) verbalizes a lone symbol as its name: "2*8" is spoken "two asterisk
+# eight", "report_v2" as "report underscore v two", "a | b" as "a vertical bar
+# b". Assistant output is full of those characters as markdown and code residue,
+# so a reply that should read as prose spells punctuation instead.
+#
+# Characters below are replaced with a SPACE (not dropped) so `snake_case` reads
+# as two words rather than one fused token. "/" is deliberately absent: it is the
+# one symbol whose name is worth hearing, because a path or a slash command reads
+# naturally as "slash".
+_SYMBOL_NAMES = frozenset("*#@&_|~^`\\\u00a7\u2122\u00ae\u00a9")
+# Signs that still mean something next to a number: "$5.32", "50%", "3 + 4".
+# Kept only when the nearest non-space neighbour on either side is a digit —
+# standalone ("a + b", "x = y") they are noise and would be spoken as names.
+_NUMERIC_SIGNS = frozenset("$£€¥₩%+=")
+
+
+def _neighbour(text: str, index: int, step: int) -> str:
+    """The nearest non-space character in *step* direction, or "" at an edge."""
+    i = index + step
+    while 0 <= i < len(text) and text[i] in " \t":
+        i += step
+    return text[i] if 0 <= i < len(text) else ""
+
+
+def _strip_symbol_names(text: str) -> str:
+    """Replace symbols the engine would speak as names with a space.
+
+    Pure function. URLs are dropped whole: ``https://x/a?b=1`` is otherwise read
+    as "h t t p s colon slash slash ... question mark ... equal sign", and no
+    listener wants that. "/" elsewhere is preserved (spoken "slash"); numeric
+    signs survive only when they sit beside a digit, so amounts and percentages
+    keep their spoken form. Text consisting of nothing but symbols is returned
+    unchanged: an empty request is a 400, and one stray word beats a failed
+    utterance.
+    """
+    import re
+
+    if not text:
+        return text
+    cleaned_text = re.sub(r"(?:https?://|www\.)\S+", " ", text, flags=re.IGNORECASE)
+    out: list[str] = []
+    for index, ch in enumerate(cleaned_text):
+        if ch in _SYMBOL_NAMES or (
+                ch in _NUMERIC_SIGNS
+                and not (_neighbour(cleaned_text, index, -1).isdigit()
+                         or _neighbour(cleaned_text, index, +1).isdigit())):
+            out.append(" ")
+        else:
+            out.append(ch)
+    cleaned = "".join(out)
+    if not cleaned.strip():
+        return text
+    if cleaned == text:
+        return text
+    return re.sub(r"[ \t]{2,}", " ", cleaned)
+
+
+
 def _split_for_engine(text: str, budget: int) -> list[str]:
     """Split *text* into engine-sized pieces at sentence, then clause, boundaries.
 
@@ -2318,7 +2378,7 @@ class Zonos3TTS(TTSProvider):
         of wasted work on a long reply.
         """
         payload: dict[str, Any] = {
-            "text": text,
+            "text": _strip_symbol_names(text),
             "language": self._language,
             "stream": False,
             "format": "wav",
@@ -3075,6 +3135,15 @@ def register(ctx) -> None:  # noqa: ANN001 - host-provided plugin context
                 enabled=_bool_setting(ctx, "emotion_stt", True),
                 engine=str(_setting(ctx, "sensevoice_engine", "onnx") or "onnx"),
                 threads=int(_setting(ctx, "sensevoice_threads", 2) or 2),
+                # Silero VAD filter: trims silence before recognition and gates
+                # out clips with no speech. On by default; any failure falls back
+                # to the built-in heuristic so it can never stop transcription.
+                vad_enabled=_bool_setting(ctx, "vad_enabled", True),
+                vad_model_path=(str(_setting(ctx, "vad_model_path", "") or "") or None),
+                vad_threshold=_float_setting(ctx, "vad_threshold", 0.5),
+                vad_min_speech_ms=int(_setting(ctx, "vad_min_speech_ms", 100) or 0),
+                vad_min_silence_ms=int(_setting(ctx, "vad_min_silence_ms", 300) or 0),
+                vad_speech_pad_ms=int(_setting(ctx, "vad_speech_pad_ms", 100) or 0),
             )
             # Preload the recogniser now, in the background. Nothing on the
             # relay's `/voice/transcribe` path warms a plugin STT provider — the

@@ -411,6 +411,169 @@ def load_audio(path: Path, ffmpeg: Optional[str] = None):
     return SR, np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
 
 
+# --------------------------------------------------------------------------- VAD
+
+
+# Silero VAD v6 — the streaming ONNX export that ships beside the SenseVoice
+# weights (``<model_dir>/../silero/silero_vad.onnx``). It is fed fixed
+# 512-sample chunks (32 ms at 16 kHz) with an LSTM state carried between them.
+#
+# This is a real VAD, not the level/flatness heuristic in ``_looks_like_speech``:
+# it decides *where* speech is, so the recogniser is fed only speech instead of
+# silence plus one hallucinated token. Measured here on this export: digital
+# silence and two noise floors peak at 0.04-0.20, tone bursts at 0.04, and real
+# Zonos speech at 0.999 with pauses correctly split.
+VAD_WINDOW = 512
+DEFAULT_VAD_MODEL = "silero/silero_vad.onnx"
+
+
+class SileroVAD:
+    """Silero VAD over its ONNX export, plus the canonical segmenter.
+
+    :meth:`probabilities` runs the whole clip in one pass (state is reset per
+    call — an utterance is independent of the one before it). :meth:`segments`
+    applies the hysteresis rules from snakers4/silero-vad: a segment opens at
+    ``threshold`` and only closes after ``min_silence_ms`` below
+    ``neg_threshold``, so a short pause inside a sentence does not split it and
+    a one-chunk spike does not become an utterance.
+    """
+
+    name = "silero"
+
+    def __init__(self, model_path: Path, *, threads: int = 1):
+        import numpy as np
+        import onnxruntime as ort
+
+        opts = ort.SessionOptions()
+        # 1.8 MB model, ~2 ms for a 3 s clip: more threads only contend with the
+        # recogniser, which is the stage that actually costs time.
+        opts.intra_op_num_threads = max(1, int(threads))
+        opts.inter_op_num_threads = 1
+        opts.log_severity_level = 4
+        self._session = ort.InferenceSession(
+            str(model_path), sess_options=opts, providers=["CPUExecutionProvider"])
+        self._sr = np.array(SR, dtype=np.int64)
+        self._lock = threading.Lock()
+
+    def probabilities(self, samples) -> "np.ndarray":
+        """Speech probability per 32 ms chunk, one pass over *samples*."""
+        import numpy as np
+
+        x = np.asarray(samples, dtype=np.float32).ravel()
+        pad = (-x.size) % VAD_WINDOW
+        if pad:
+            x = np.concatenate([x, np.zeros(pad, dtype=np.float32)])
+        if x.size == 0:
+            return np.empty(0, dtype=np.float32)
+        h = np.zeros((2, 1, 64), dtype=np.float32)
+        c = np.zeros((2, 1, 64), dtype=np.float32)
+        out = np.empty(x.size // VAD_WINDOW, dtype=np.float32)
+        with self._lock:  # the LSTM state is shared; one clip at a time
+            for j, i in enumerate(range(0, x.size, VAD_WINDOW)):
+                prob, h, c = self._session.run(
+                    None,
+                    {"input": x[i:i + VAD_WINDOW][None, :], "sr": self._sr,
+                     "h": h, "c": c},
+                )
+                out[j] = prob[0, 0]
+        return out
+
+    def segments(self, samples, *, threshold: float = 0.5,
+                 neg_threshold: Optional[float] = None,
+                 min_speech_ms: int = 100, min_silence_ms: int = 300,
+                 speech_pad_ms: int = 100) -> list[dict[str, int]]:
+        """Speech regions as sample ranges: ``[{"start": i, "end": j}, ...]``."""
+        import numpy as np
+
+        x = np.asarray(samples, dtype=np.float32).ravel()
+        probs = self.probabilities(x)
+        if probs.size == 0:
+            return []
+        threshold = float(threshold)
+        neg = (float(neg_threshold) if neg_threshold is not None
+               else max(threshold - 0.15, 0.01))
+        min_speech = SR * max(0, int(min_speech_ms)) / 1000.0
+        min_silence = SR * max(0, int(min_silence_ms)) / 1000.0
+        pad = SR * max(0, int(speech_pad_ms)) / 1000.0
+        audio_len = x.size
+
+        triggered = False
+        current: dict[str, int] = {}
+        temp_end = 0
+        found: list[dict[str, int]] = []
+        for i in range(probs.size):
+            prob = float(probs[i])
+            sample = i * VAD_WINDOW
+            if prob >= threshold and temp_end:
+                temp_end = 0  # speech resumed inside the tolerated pause
+            if prob >= threshold and not triggered:
+                triggered = True
+                current = {"start": sample}
+                continue
+            if prob < neg and triggered:
+                if not temp_end:
+                    temp_end = sample
+                if sample - temp_end < min_silence:
+                    continue  # a pause, not the end of speech
+                current["end"] = temp_end
+                if current["end"] - current["start"] > min_speech:
+                    found.append(current)
+                current = {}
+                temp_end = 0
+                triggered = False
+
+        if current and audio_len - current["start"] > min_speech:
+            current["end"] = audio_len
+            found.append(current)
+
+        for seg in found:
+            seg["start"] = max(0, int(seg["start"] - pad))
+            seg["end"] = min(audio_len, int(seg["end"] + pad))
+
+        merged: list[dict[str, int]] = []
+        for seg in found:
+            if merged and seg["start"] <= merged[-1]["end"]:
+                merged[-1]["end"] = max(merged[-1]["end"], seg["end"])
+            else:
+                merged.append(dict(seg))
+        return merged
+
+    def trim(self, samples, **opts):
+        """``(trimmed_samples | None, segments)`` — concatenated speech only."""
+        import numpy as np
+
+        x = np.asarray(samples, dtype=np.float32).ravel()
+        segs = self.segments(x, **opts)
+        if not segs:
+            return None, segs
+        trimmed = np.concatenate([x[s["start"]:s["end"]] for s in segs])
+        return trimmed, segs
+
+
+def _gate_audio(samples, vad_filter):
+    """Decide whether *samples* hold speech, trimming silence with the VAD.
+
+    Returned as ``(samples | None, via)``:
+
+    * ``(None, "vad" | "heuristic")`` — no speech, skip the decode.
+    * ``(trimmed, "vad")`` — the VAD found speech; ``trimmed`` is speech only.
+    * ``(samples, "heuristic")`` — the VAD is disabled/missing/failed, so the
+      cheap two-statistic gate decided instead.
+
+    Kept module-level so both backends share exactly one gate decision.
+    """
+    if vad_filter is not None:
+        trimmed, info = vad_filter(samples)
+        if trimmed is None:
+            return None, "vad"
+        if info is not None:
+            return trimmed, "vad"
+        # info is None -> VAD off/unavailable/errored: fall through to heuristic.
+    if not _looks_like_speech(samples):
+        return None, "heuristic"
+    return samples, "heuristic"
+
+
 # --------------------------------------------------------------------------- token parsing
 
 
@@ -499,20 +662,28 @@ class _SherpaBackend:
     name = "sherpa"
 
     def __init__(self, model_path: Path, tokens_path: Path, *, threads: int = DEFAULT_THREADS,
-                 use_itn: bool = True):
+                 use_itn: bool = True, vad_filter=None):
         import sherpa_onnx
         self._rec = sherpa_onnx.OfflineRecognizer.from_sense_voice(
             model=str(model_path), tokens=str(tokens_path),
             num_threads=max(1, int(threads)), use_itn=bool(use_itn),
             debug=False, language="auto")
+        self._vad_filter = vad_filter
         self._lock = threading.Lock()
 
-    def recognise(self, path: Path, *, language: int = 0, ffmpeg: Optional[str] = None) -> EmotionResult:
+    def recognise(self, path: Path, *, language: int = 0, ffmpeg: Optional[str] = None,
+                  skip_gate: bool = False) -> EmotionResult:
         rate, samples = load_audio(path, ffmpeg)
-        if not _looks_like_speech(samples):
-            logger.debug("sensevoice: no speech in %.2fs of audio; skipping decode",
-                         samples.size / SR)
-            return EmotionResult(no_speech=True)
+        total = samples.size
+        if not skip_gate:
+            samples, via = _gate_audio(samples, self._vad_filter)
+            if samples is None:
+                logger.debug("sensevoice: no speech (%s) in %.2fs of audio; "
+                             "skipping decode", via, total / SR)
+                return EmotionResult(no_speech=True)
+            if via == "vad" and samples.size < total:
+                logger.debug("sensevoice: VAD kept %.2fs of %.2fs before decode",
+                             samples.size / SR, total / SR)
         with self._lock:  # one recognizer, one utterance at a time
             stream = self._rec.create_stream()
             stream.accept_waveform(rate, samples)
@@ -534,7 +705,7 @@ class _OnnxBackend:
     name = "onnx"
 
     def __init__(self, model_path: Path, tokens_path: Path, *, threads: int = DEFAULT_THREADS,
-                 use_itn: bool = True):
+                 use_itn: bool = True, vad_filter=None):
         import onnxruntime as ort
         opts = ort.SessionOptions()
         # Utterances are short and arrive serially; a wide pool both steals cores
@@ -544,23 +715,33 @@ class _OnnxBackend:
             str(model_path), sess_options=opts, providers=["CPUExecutionProvider"])
         self.text_norm = TEXT_NORM_ON if use_itn else 1
         self._vocab = _load_vocab(tokens_path)
+        self._vad_filter = vad_filter
         self._lock = threading.Lock()
 
-    def recognise(self, path: Path, *, language: int = 0, ffmpeg: Optional[str] = None) -> EmotionResult:
+    def recognise(self, path: Path, *, language: int = 0, ffmpeg: Optional[str] = None,
+                  skip_gate: bool = False) -> EmotionResult:
         import numpy as np
         rate, samples = load_audio(path, ffmpeg)
         if rate != SR:  # the ORT graph is fixed at 16 kHz
             raise RuntimeError(f"expected {SR} Hz audio, got {rate} Hz")
         if samples.size == 0:
             raise RuntimeError("audio decoded to zero samples")
-        # SenseVoice has no no-speech output: on silence its CTC head emits one
-        # arbitrary but confident token. Refuse the clip before it can become a
-        # user turn — the ghost token would otherwise read as something the
-        # speaker said (`我.` from a muted mic).
-        if not _looks_like_speech(samples):
-            logger.debug("sensevoice: no speech in %.2fs of audio; skipping decode",
-                         samples.size / SR)
-            return EmotionResult(no_speech=True)
+        total = samples.size
+        if not skip_gate:
+            # SenseVoice has no no-speech output: on silence its CTC head emits
+            # one arbitrary but confident token. The VAD (or, failing that, the
+            # cheap heuristic) refuses such a clip before it can become a user
+            # turn — the ghost token would otherwise read as something the
+            # speaker said (`我.` from a muted mic) — and trims dead air so the
+            # decode is faster and the transcript cleaner.
+            samples, via = _gate_audio(samples, self._vad_filter)
+            if samples is None:
+                logger.debug("sensevoice: no speech (%s) in %.2fs of audio; "
+                             "skipping decode", via, total / SR)
+                return EmotionResult(no_speech=True)
+            if via == "vad" and samples.size < total:
+                logger.debug("sensevoice: VAD kept %.2fs of %.2fs before decode",
+                             samples.size / SR, total / SR)
         feat = _apply_lfr(_fbank(samples))
         with self._lock:
             logits = self._session.run(None, {
@@ -651,7 +832,11 @@ class SenseVoiceEmotion:
 
     def __init__(self, model_dir: Optional[Path] = None, *, enabled: bool = True,
                  ffmpeg: Optional[str] = None, engine: str = "onnx",
-                 threads: int = DEFAULT_THREADS, use_itn: bool = True):
+                 threads: int = DEFAULT_THREADS, use_itn: bool = True,
+                 vad_enabled: bool = True, vad_model_path: Optional[str] = None,
+                 vad_threshold: float = 0.5, vad_neg_threshold: Optional[float] = None,
+                 vad_min_speech_ms: int = 100, vad_min_silence_ms: int = 300,
+                 vad_speech_pad_ms: int = 100):
         self.model_dir = Path(model_dir or os.environ.get("SENSEVOICE_ONNX_DIR")
                               or DEFAULT_MODEL_DIR)
         self.enabled = enabled
@@ -659,7 +844,23 @@ class SenseVoiceEmotion:
         self._engine = (engine or "onnx").strip().lower()
         self._threads = max(1, int(threads))
         self._use_itn = bool(use_itn)
+        # -- VAD (see SileroVAD) ------------------------------------------
+        # The filter trims silence before the recogniser sees it. It is
+        # fail-open: a missing/broken model falls back to _looks_like_speech, so
+        # enabling it can never make transcription stop working.
+        self.vad_enabled = bool(vad_enabled)
+        self._vad_model_path = Path(vad_model_path) if vad_model_path else None
+        self._vad_threshold = float(vad_threshold)
+        self._vad_neg_threshold = (None if vad_neg_threshold is None
+                                   else float(vad_neg_threshold))
+        self._vad_min_speech_ms = max(0, int(vad_min_speech_ms))
+        self._vad_min_silence_ms = max(0, int(vad_min_silence_ms))
+        self._vad_speech_pad_ms = max(0, int(vad_speech_pad_ms))
+        self._vad = None
+        self._vad_error = ""
+        self._vad_lock = threading.Lock()
         self._backend = None
+
         # True once a successful warm decode has run (distinguishes "session
         # built" from "kernels warmed"; only the latter makes the next real call
         # fast).
@@ -679,6 +880,18 @@ class SenseVoiceEmotion:
     @property
     def tokens_path(self) -> Path:
         return self.model_dir / "tokens.txt"
+
+    @property
+    def vad_model_path(self) -> Path:
+        """Silero VAD export: explicit override, else beside the SenseVoice weights."""
+        if self._vad_model_path is not None:
+            return self._vad_model_path
+        return self.model_dir.parent / DEFAULT_VAD_MODEL
+
+    def vad_available(self) -> bool:
+        """True when the filter is enabled and its model file is present."""
+        return bool(self.vad_enabled) and self.vad_model_path.is_file()
+
 
     @property
     def engine(self) -> str:
@@ -715,7 +928,8 @@ class SenseVoiceEmotion:
                 raise RuntimeError(f"unknown SenseVoice engine {name!r}")
             try:
                 self._backend = cls(self.model_path, self.tokens_path,
-                                    threads=self._threads, use_itn=self._use_itn)
+                                    threads=self._threads, use_itn=self._use_itn,
+                                    vad_filter=self._filter_samples)
             except Exception:
                 if name != "sherpa":
                     raise
@@ -724,8 +938,72 @@ class SenseVoiceEmotion:
                 logger.warning("sensevoice: sherpa backend failed; using onnxruntime",
                                exc_info=True)
                 self._backend = _OnnxBackend(self.model_path, self.tokens_path,
-                                             threads=self._threads, use_itn=self._use_itn)
+                                             threads=self._threads, use_itn=self._use_itn,
+                                             vad_filter=self._filter_samples)
         return self._backend
+
+    # -- VAD --------------------------------------------------------------
+    def _get_vad(self):
+        """Lazily build the Silero session; ``None`` when it cannot be used."""
+        if not self.vad_available():
+            return None
+        if self._vad is not None:
+            return self._vad
+        with self._vad_lock:
+            if self._vad is not None:
+                return self._vad
+            try:
+                self._vad = SileroVAD(self.vad_model_path)
+            except Exception as exc:  # noqa: BLE001 - fall back, never break STT
+                self._vad_error = str(exc)
+                logger.warning(
+                    "sensevoice: VAD model failed to load (%s); using the speech gate",
+                    exc)
+                return None
+        return self._vad
+
+    def _filter_samples(self, samples):
+        """Trim *samples* to the speech the VAD found.
+
+        Returns ``(samples, info)``:
+
+        * ``samples`` is ``None`` when the clip holds no speech — the caller
+          returns ``no_speech`` without paying for a decode.
+        * ``info`` is ``None`` when VAD is disabled, missing or errored, which
+          tells the caller to fall through to the cheap heuristic gate. Any VAD
+          failure therefore costs accuracy, never the utterance.
+        * otherwise ``info`` is a small dict for logging/telemetry.
+        """
+        vad = self._get_vad()
+        if vad is None:
+            return samples, None
+        try:
+            trimmed, segs = vad.trim(
+                samples, threshold=self._vad_threshold,
+                neg_threshold=self._vad_neg_threshold,
+                min_speech_ms=self._vad_min_speech_ms,
+                min_silence_ms=self._vad_min_silence_ms,
+                speech_pad_ms=self._vad_speech_pad_ms)
+        except Exception as exc:  # noqa: BLE001 - a VAD bug must not eat a turn
+            self._vad_error = str(exc)
+            logger.warning("sensevoice: VAD inference failed (%s); using the speech gate",
+                           exc)
+            return samples, None
+        total = len(samples)
+        if trimmed is None:
+            # The VAD segmenter needs a little context, so a sub-500 ms one-word
+            # clip can slip under it (measured: a 120 ms "no" peaks at 0.05, a
+            # 180 ms one at 0.52). Let the cheap heuristic rescue those instead
+            # of eating a real utterance; on a normal-length clip, trust the VAD
+            # and drop the silence.
+            if total < int(0.5 * SR) and _looks_like_speech(samples):
+                return samples, {"segments": 0, "rescued": True,
+                                 "total_seconds": round(total / SR, 3)}
+            return None, {"segments": 0, "total_seconds": round(total / SR, 3)}
+        kept = sum(s["end"] - s["start"] for s in segs)
+        return trimmed, {"segments": len(segs),
+                         "kept_seconds": round(kept / SR, 3),
+                         "total_seconds": round(total / SR, 3)}
 
     # -- lifecycle --------------------------------------------------------
     def unload(self) -> bool:
@@ -744,6 +1022,10 @@ class SenseVoiceEmotion:
             had = self._backend is not None
             self._backend = None
             self._warm_decoded = False
+        with self._vad_lock:
+            had = had or self._vad is not None
+            self._vad = None
+            self._vad_error = ""
         if had:
             logger.info("sensevoice: backend released (~323 MB, 0 VRAM)")
         return had
@@ -786,6 +1068,9 @@ class SenseVoiceEmotion:
                 self._preloading = True
             try:
                 backend = self._get_backend()
+                # Warm the VAD session too; it is only ~1.8 MB but a cold ORT
+                # build still costs ~100 ms on the first utterance.
+                self._get_vad()
                 # If an unload landed while the session was being built, do not
                 # warm-decode into a backend that no longer belongs to us: drop
                 # the reference and let the next call rebuild cleanly.
@@ -796,12 +1081,17 @@ class SenseVoiceEmotion:
                 # builds kernels per input shape on first run), so run one silent
                 # decode through the same frontend. 0.5 s of zeros is enough to
                 # take the shape path without producing a transcript.
+                #
+                # `skip_gate=True` matters: both the VAD and the heuristic would
+                # correctly call this all-zero clip speechless and return before
+                # touching the graph, which is what a warm decode must NOT do.
                 warm_path = None
                 try:
                     with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as fh:
                         warm_path = fh.name
                         fh.write(_silence_wav(seconds=0.5))
-                    backend.recognise(Path(warm_path), language=0, ffmpeg=None)
+                    backend.recognise(Path(warm_path), language=0, ffmpeg=None,
+                                      skip_gate=True)
                     self._warm_decoded = True
                     logger.debug("sensevoice: backend preloaded (%s)",
                                  type(backend).__name__)
@@ -849,7 +1139,13 @@ class SenseVoiceEmotion:
     def status(self) -> dict[str, Any]:
         return {"engine": self.engine, "available": self.is_available(),
                 "model_dir": str(self.model_dir), "threads": self._threads,
-                "itn": self._use_itn, "last_error": self.last_error}
+                "itn": self._use_itn, "last_error": self.last_error,
+                "vad": {"enabled": self.vad_enabled,
+                        "available": self.vad_available(),
+                        "model": str(self.vad_model_path),
+                        "loaded": self._vad is not None,
+                        "threshold": self._vad_threshold,
+                        "last_error": self._vad_error}}
 
 
 # --------------------------------------------------------------------------- STT provider
@@ -981,7 +1277,8 @@ def make_stt_provider(detector: SenseVoiceEmotion, *, on_result=None,
         def status(self) -> dict[str, Any]:
             return {"loaded": self._det.is_loaded(),
                     "engine": self._det.engine,
-                    "available": self._det.is_available()}
+                    "available": self._det.is_available(),
+                    "vad": self._det.status().get("vad", {})}
 
         def transcribe(self, file_path: str, *, model: Optional[str] = None,
                        language: Optional[str] = None, **extra: Any) -> dict[str, Any]:
