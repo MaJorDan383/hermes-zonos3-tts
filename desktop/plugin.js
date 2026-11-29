@@ -30,8 +30,11 @@ import {
   DropdownMenuItem,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
-  Input,
-  ScrollArea,
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
   useQuery
 } from '@hermes/plugin-sdk'
 import { useEffect, useRef, useState } from 'react'
@@ -82,123 +85,110 @@ function windowText(seconds) {
  * menu only selects what is already available.
  */
 function VoicePicker({ ctx, status }) {
-  const [filter, setFilter] = useState("")
   const [note, setNote] = useState("")
 
   const voices = useQuery({
     queryKey: [ID, "voices"],
     queryFn: () => ctx.rest("/voices"),
-    refetchInterval: 30000
+    refetchInterval: 15000
   })
 
   const data = voices.data || {}
   const engine = data.engine || []
   const local = data.local || []
   const current = data.current || (status && status.voice) || ""
-  const failing = Boolean(voices.error)
 
-  const selectVoice = (name) => {
+  // One flat option list: engine voices keyed by their engine id, local clips by
+  // name. A Select needs a single string value, so the two are prefixed.
+  const options = [
+    ...engine.map((v) => ({ value: v.id, label: v.label || v.id, group: "Engine" })),
+    ...local.map((v) => ({ value: v.name, label: v.name, group: "Local clip" }))
+  ]
+
+  // The stored voice may be a NAME ("Savannah") or an engine id
+  // ("default_de4d..."), so resolve the current label for display.
+  const currentOption =
+    options.find((o) => o.value === current) ||
+    options.find((o) => (o.label || "").toLowerCase().startsWith(String(current).toLowerCase()))
+
+  const [pending, setPending] = useState("")
+
+  const choose = (value) => {
+    if (!value || value === current) return
+    setPending(value)
     setNote("")
     ctx
-      .rest("/settings", { method: "POST", body: { voice: name } })
+      .rest("/settings", { method: "POST", body: { voice: value } })
       .then(() => {
-        setNote(`Voice set to ${name}`)
+        const picked = options.find((o) => o.value === value)
+        setNote(`Voice set to ${picked ? picked.label : value} — applies to the next sentence`)
         voices.refetch()
       })
-      .catch((err) => setNote(String((err && err.message) || err)))
+      .catch((err) => setNote(String((err && err.message) || err || "could not set voice")))
+      .finally(() => setPending(""))
   }
 
-  const openUrl = (url) => {
+  const openCatalogue = () => {
     try {
-      window.hermesDesktop?.openExternal?.(url)
+      window.hermesDesktop?.openExternal?.(
+        data.catalogue_url || "https://projects.laion.ai/moss-reference-voice-taxonomy/")
     } catch {
-      /* a plain browser has no bridge; nothing to fall back to */
+      /* no bridge in a plain browser */
     }
   }
 
-  const f = filter.trim().toLowerCase()
-  const match = (n) => !f || n.toLowerCase().includes(f)
-  const userName = (v) => (v && v.label) || (v && v.name) || ""
-  const engineRows = engine.filter((v) => match(userName(v)))
-  const engineLabels = new Set(engine.map(userName))
-  const localRows = local.filter((v) => match(v.name))
-    .filter((v) => !engineLabels.has(v.name))
-
-  const row = (name, { selected, badge, value }) =>
-    jsx("div", {
-      key: value || name,
-      className: cn(
-        "flex items-center gap-1.5 rounded px-1.5 py-1 text-xs",
-        "hover:bg-(--chrome-action-hover) cursor-pointer"
-      ),
-      onClick: () => selectVoice(value || name),
-      children: [
-        jsx(Codicon, {
-          name: selected ? "check" : "blank",
-          className: "shrink-0 text-[11px] text-muted-foreground"
-        }),
-        jsx("span", { className: "truncate", children: name }),
-        badge
-          ? jsx("span", {
-            className: "ml-1 shrink-0 rounded bg-(--chrome-action-hover) px-1 "
-              + "text-[9px] uppercase text-muted-foreground",
-            children: badge
-          })
-          : null
-      ]
-    })
-
-  if (failing) {
+  if (voices.error) {
     return jsx("div", {
       className: NOTE,
       children: `Voice list unavailable: ${String((voices.error && voices.error.message) || voices.error)}`
     })
   }
 
+  const engineOpts = options.filter((o) => o.group === "Engine")
+  const localOpts = options.filter((o) => o.group === "Local clip")
+
   return jsx("div", {
-    className: "space-y-1.5",
+    className: "space-y-1.5 px-1",
     children: [
-      jsx(Input, {
-        value: filter,
-        onChange: (e) => setFilter(e.target.value),
-        placeholder: "Filter voices…",
-        className: "h-7 text-xs"
-      }),
-      jsx(ScrollArea, {
-        className: "max-h-52",
-        children: jsx("div", {
-          className: "space-y-0.5 pr-1",
-          children: [
-            engineRows.length
-              ? [
-                jsx("div", { key: "h-engine", className: MENU_LABEL, children: "Engine voices" }),
-                ...engineRows.map((v) =>
-                  row(userName(v), {
-                    selected: v.id === current || userName(v) === current,
-                    value: v.id
-                  }))
-              ]
-              : jsx("div", {
-                key: "no-engine",
-                className: NOTE,
-                children: engine.length
-                  ? "No engine voice matches"
-                  : "Engine unloaded — start it to see its voices"
-              }),
-            localRows.length
-              ? [
-                jsx("div", { key: "h-local", className: MENU_LABEL, children: "Local clips" }),
-                ...localRows.map((v) =>
-                  row(v.name, { selected: v.name === current, badge: "clip" }))
-              ]
-              : null
-          ]
-        })
+      jsx(Select, {
+        value: pending || currentOption?.value || current || "",
+        onValueChange: choose,
+        children: [
+          jsx(SelectTrigger, {
+            className: "h-7 text-xs",
+            children: jsx(SelectValue, {
+              placeholder: engine.length || local.length ? "Choose a voice…" : "Engine unloaded"
+            })
+          }),
+          jsx(SelectContent, {
+            className: "max-h-72",
+            children: [
+              engineOpts.length
+                ? jsx("div", {
+                  key: "grp-engine",
+                  className: MENU_LABEL,
+                  children: "Engine voices"
+                })
+                : null,
+              ...engineOpts.map((o) =>
+                jsx(SelectItem, { key: o.value, value: o.value, children: o.label })),
+              localOpts.length
+                ? jsx("div", {
+                  key: "grp-local",
+                  className: MENU_LABEL,
+                  children: "Local clips"
+                })
+                : null,
+              ...localOpts.map((o) =>
+                jsx(SelectItem, { key: o.value, value: o.value, children: o.label }))
+            ]
+          })
+        ]
       }),
       jsx(DropdownMenuItem, {
         onSelect: (e) => {
           if (e && e.preventDefault) e.preventDefault()
-          openUrl(data.catalogue_url || "https://projects.laion.ai/moss-reference-voice-taxonomy/")
+          openCatalogue()
         },
         children: [
           jsx(Codicon, { name: "link-external", className: "mr-2 text-xs" }),
@@ -209,7 +199,9 @@ function VoicePicker({ ctx, status }) {
         ? jsx("div", { className: NOTE, children: note })
         : jsx("div", {
           className: NOTE,
-          children: `Drop clip files in: ${data.gallery_dir || "cache/zonos3-tts/voice_gallery"}`
+          children: currentOption
+            ? `Now: ${currentOption.label}`
+            : (current ? `Now: ${current}` : "No voice selected")
         })
     ]
   })

@@ -926,6 +926,9 @@ class EngineSupervisor:
         self.request_timeout = request_timeout
         self.retry_attempts = max(1, int(retry_attempts))
         self.default_voice = default_voice
+        # Live reader set by register() so a chip selection applies to the next
+        # utterance without a restart. Falls back to the captured default.
+        self._voice_fn = None
         self._settings_fn = settings_fn
         self._server_exe = server_exe
         self._log_path = runtime_dir / "engine.log"
@@ -953,6 +956,23 @@ class EngineSupervisor:
         self._disabled_cache: dict[str, frozenset[str]] = {}
 
     # -- settings ---------------------------------------------------------
+    def effective_voice(self) -> str:
+        """The voice a request should use right now.
+
+        A live read (chip selection -> next utterance) with the value captured at
+        register() as the fallback, so a host without a settings reader still
+        behaves as before.
+        """
+        fn = getattr(self, "_voice_fn", None)
+        if fn is not None:
+            try:
+                live = str(fn() or "").strip()
+                if live:
+                    return live
+            except Exception:  # noqa: BLE001 - settings must never break speech
+                pass
+        return str(self.default_voice or "")
+
     def _live(self, key: str, fallback: float) -> float:
         fn = self._settings_fn
         if fn is None:
@@ -1810,7 +1830,7 @@ class EngineSupervisor:
         is *called*, which is exactly the "engine loads for no reason" behaviour.
         With False an engine that is down yields None and the caller falls back.
         """
-        want = (voice or self.default_voice or "").strip()
+        want = (voice or self.effective_voice() or "").strip()
         if not want:
             return None
         people = self.voices()
@@ -1860,7 +1880,7 @@ class EngineSupervisor:
                 "pid": pid,
                 "last_error": self.last_error,
                 "endpoint": self.client.base_url,
-                "voice": self.default_voice,
+                "voice": self.effective_voice(),
                 "voices": len(self._voices),
                 "retry_attempts": self.retry_attempts,
             }
@@ -2799,6 +2819,39 @@ def _setting(ctx, key: str, default: Any = None) -> Any:
     return default if value is None else value
 
 
+def _live_voice_fn(ctx):
+    """Re-read ``voice`` with a short cache.
+
+    The voice is a USER ACTION, not a startup constant: picking one in the chip
+    must apply to the next utterance. It used to be captured once in
+    ``register()`` (``default_voice=str(_setting(ctx, "voice", ""))``), so the
+    write landed in config.yaml and the running provider never saw it -- the
+    selection appeared to do nothing, forever.
+
+    Short TTL (1 s) because a human is waiting on this one; the same memo trick as
+    the windows, so a burst of sentence requests does not re-parse config.yaml per
+    sentence.
+    """
+    cache: dict[str, tuple[str, float]] = {}
+    lock = threading.Lock()
+    ttl = 1.0
+
+    def _read() -> str:
+        now = time.time()
+        with lock:
+            hit = cache.get("v")
+            if hit and (now - hit[1]) < ttl:
+                return hit[0]
+        try:
+            value = str(_setting(ctx, "voice", "") or "")
+        except Exception:  # noqa: BLE001 - settings must never break speech
+            value = ""
+        with lock:
+            cache["v"] = (value, now)
+        return value
+    return _read
+
+
 def _float_setting(ctx, key: str, default: float) -> float:
     try:
         return float(_setting(ctx, key, default))
@@ -2921,6 +2974,9 @@ def register(ctx) -> None:  # noqa: ANN001 - host-provided plugin context
         settings_fn=_live_setting_fn(ctx),
         server_exe=Path(str(server_exe)) if server_exe else None,
     )
+    # A chip voice selection must apply to the NEXT utterance, so the voice is
+    # read live rather than captured once at register().
+    sup._voice_fn = _live_voice_fn(ctx)
 
     provider = Zonos3TTS(
         sup,
