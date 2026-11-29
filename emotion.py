@@ -232,6 +232,12 @@ _REPLY_DIRECTIONS = {
     "ecstatic": "emotions.ecstatic",
     "disgusted": "emotions.disgusted",
     "realizing": "emotions.realizing",
+    # Referenced by the happy and surprised pools. Missing from this map meant
+    # choose_direction() could return them, reply_prosody() then failed the
+    # _REPLY_DIRECTIONS lookup and returned {} -- so those turns got NO steering
+    # at all, silently.
+    "adoring": "emotions.adoring",
+    "confused": "emotions.confused",
 }
 
 
@@ -573,7 +579,11 @@ def choose_direction(emotion: Optional[str], *, previous: Optional[str] = None,
     phase = 0
     prev = normalise(previous) if previous else ""
     if prev and prev != key:
-        phase = 1 + (abs(hash(prev)) % max(1, len(options) - 1))
+        # A different previous affect must change where the walk STARTS, so the
+        # offset is forced ODD. With a 2-wide spread (the common case at high
+        # intensity) an even offset lands on the same parity as no history at all,
+        # which made `previous` a no-op.
+        phase = 1 + 2 * (abs(hash(prev)) % max(1, len(options)))
     base = (turn - 1) + phase
     if seed is not None:
         base += abs(hash(seed)) % max(1, len(options))

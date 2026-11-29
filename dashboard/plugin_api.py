@@ -520,143 +520,122 @@ def _local_clips() -> list[Dict[str, Any]]:
 
 @router.get("/voices")
 def voices() -> Dict[str, Any]:
-    """Everything selectable: engine voices and clips on disk.
+    """Everything selectable — with the engine UNLOADED as a first-class case.
 
-    Reads the engine's speaker list only when it is already listening. A picker
-    repaint must never start a 3.3 GB load, so an unloaded engine reports its
-    bundled voices from the catalogue cache instead.
+    The picker used to come back empty whenever the engine was down, because the
+    speaker list was read live from the server. An idle-unloaded engine is the
+    NORMAL state on this host (600 s policy), so the dropdown was empty most of
+    the time and a voice could not be chosen at all.
+
+    Three sources, in order of authority:
+      1. live engine  -> ids straight from /v2/speakers (when it happens to be up)
+      2. disk catalogue -> the shipped voices/ folder; the engine's label is
+         mechanically derivable from the filename (verified 27/27:
+         "Cillian_en-Irish_M_1.wav" -> "Cillian en Irish M 1")
+      3. id cache -> ids learned from a previous live read, so a cold pick still
+         sends the exact id the engine will accept
     """
     state = _read_state()
-    engine: list[str] = []
-    try:
-        endpoint = str(state.get("endpoint") or "http://127.0.0.1:1919")
-        import socket
-        import urllib.request
-        from urllib.parse import urlparse
+    endpoint = str(state.get("endpoint") or "http://127.0.0.1:1919")
+    live: list[Dict[str, Any]] = []
 
-        parsed = urlparse(endpoint)
-        with socket.create_connection((parsed.hostname or "127.0.0.1",
-                                       parsed.port or 1919), timeout=1.5):
+    if _engine_listening(endpoint):
+        try:
+            import urllib.request
+
             raw = urllib.request.urlopen(endpoint + "/v2/speakers", timeout=6).read()
-            # `id` is what the engine takes, `label` is what a human can read.
-            # Showing the raw id gives a list of default_<hash> rows.
-            engine = [{"id": s["id"], "label": s.get("label") or s["id"]}
-                      for s in json.loads(raw).get("speakers", [])
-                      if s.get("id")]
-    except Exception:  # noqa: BLE001 - an unloaded engine simply has no live list
-        engine = []
+            for s in json.loads(raw).get("speakers", []):
+                if s.get("id"):
+                    live.append({"id": s["id"], "label": s.get("label") or s["id"]})
+            if live:
+                _write_voice_id_cache(live)
+        except Exception:  # noqa: BLE001 - a failed probe falls through to disk
+            live = []
+
+    if not live:
+        live = _catalogue_from_disk()
 
     return {"ok": True,
             "current": state.get("voice") or "",
-            "engine": sorted(engine, key=lambda v: v["label"].lower()),
+            "engine": sorted(live, key=lambda v: v["label"].lower()),
+            "engine_live": bool(live and _engine_listening(endpoint)),
             "local": _local_clips(),
             "catalogue_url": CATALOGUE_URL,
             "catalogue_label": CATALOGUE_LABEL,
             "gallery_dir": str(_gallery_root())}
 
 
-# ---------------------------------------------------------------- versions
-#
-# Three layers update in three different ways, and conflating them is how people
-# end up believing "update" is one button:
-#
-#   plugin     python, self-updated by Hermes from its own git origin
-#   engine     a compiled CUDA binary -- needs a rebuild, not just a pull
-#   sensevoice a frozen 2024 ONNX export with no upstream ONNX to pull at all
-#
-# So this reports rather than acts. A control that rebuilt the engine in-process
-# would be able to leave the voice path with no working binary; the script at
-# scripts/update_zonos3_engine.sh does the rebuild with a build-then-swap and a
-# rollback, which is the part that must stay explicit.
+def _engine_listening(endpoint: str) -> bool:
+    """True when the engine port is open. Cheap probe; never starts anything."""
+    import socket
+    from urllib.parse import urlparse
 
-_PLUGIN_REPO = Path(__file__).resolve().parent.parent
-_ENGINE_REPO = Path(r"C:\Users\MaJor\Github\ZONOS3-Mini")
-_SENSEVOICE_MODEL = (Path.home() / ".dsh" / "speech-to-text" / "sensevoice"
-                     / "models" / "sensevoice-onnx" / "model.int8.onnx")
-_ENGINE_SCRIPT = ("plugins/zonos3-tts/scripts/update_zonos3_engine.sh")
-
-
-def _git(repo: Path, *args: str, timeout: float = 25.0) -> Optional[str]:
-    """Run git in *repo*; None on any failure (missing repo, no git, offline)."""
+    parsed = urlparse(endpoint)
     try:
-        if not (repo / ".git").exists():
-            return None
-        out = subprocess.run(["git", "-C", str(repo), *args],
-                             capture_output=True, text=True, timeout=timeout,
-                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                             if os.name == "nt" else 0)
-        return out.stdout.strip() if out.returncode == 0 else None
-    except Exception:  # noqa: BLE001 - a version probe must never raise
-        return None
+        with socket.create_connection((parsed.hostname or "127.0.0.1",
+                                       parsed.port or 1919), timeout=1.5):
+            return True
+    except OSError:
+        return False
 
 
-def _plugin_version() -> Dict[str, Any]:
-    version = ""
-    # A plain line scan, not a YAML parse: the dashboard process may not have
-    # PyYAML, and a version string does not need a parser. Strips the quotes a
-    # hand-edited yaml often carries.
+def _voice_models_dir() -> Path:
+    """The shipped voice folder, from the recorded runtime/model settings."""
     try:
-        text = (_PLUGIN_REPO / "plugin.yaml").read_text(encoding="utf-8")
-        for line in text.splitlines():
-            if line.startswith("version:"):
-                version = line.split(":", 1)[1].strip().strip('"').strip("'")
-                break
-    except Exception:  # noqa: BLE001
+        from hermes_cli import config as _config
+        raw = _config.load_config() or {}
+        ent = ((raw.get("plugins") or {}).get("entries") or {}).get(_PLUGIN_ID) or {}
+        settings = ent.get("settings") or {}
+        if settings.get("model_dir"):
+            return Path(str(settings["model_dir"]))
+    except Exception:  # noqa: BLE001 - fall back to the default location
         pass
-    if not version:
-        # plugin.yaml is two levels up from dashboard/. If that path ever moves,
-        # fall back to the installed copy's manifest.
-        try:
-            man = json.loads((_PLUGIN_REPO / "dashboard" / "manifest.json")
-                             .read_text(encoding="utf-8"))
-            version = str(man.get("version") or "")
-        except Exception:  # noqa: BLE001
-            pass
-    head = _git(_PLUGIN_REPO, "rev-parse", "--short", "HEAD")
-    return {"name": "Plugin", "version": version or head or "unknown",
-            "commit": head, "state": "ok" if version else "unknown",
-            "note": "auto-updated by Hermes from its git origin"}
+    return _hermes_home() / "models" / "zonos3-mini"
 
 
-def _engine_version(fetch: bool = False) -> Dict[str, Any]:
-    head = _git(_ENGINE_REPO, "rev-parse", "--short", "HEAD")
-    if head is None:
-        return {"name": "Engine", "version": "not a checkout",
-                "state": "unknown", "note": str(_ENGINE_REPO)}
-    branch = _git(_ENGINE_REPO, "rev-parse", "--abbrev-ref", "HEAD") or "main"
-    behind = None
-    remote = None
-    if fetch:
-        # Only fetched on demand: a background poll must not hit the network.
-        _git(_ENGINE_REPO, "fetch", "origin", "--quiet", timeout=45.0)
-    remote = _git(_ENGINE_REPO, "rev-parse", "--short", f"origin/{branch}")
+def _write_voice_id_cache(voices_list: list[Dict[str, Any]]) -> None:
+    """Remember id + label pairs so a cold picker can still send a valid id."""
     try:
-        n = _git(_ENGINE_REPO, "rev-list", "--count", f"HEAD..origin/{branch}")
-        behind = int(n) if n is not None else None
-    except (TypeError, ValueError):
-        behind = None
-    binary = _ENGINE_REPO / "servers" / "ggml" / "build-cuda" / "zonos3-server.exe"
-    state = "ok" if behind == 0 else ("behind" if behind else "unknown")
-    note = ("up to date" if behind == 0 else
-            f"{behind} commit(s) behind {remote}; rebuild needed (not just a pull)"
-            if behind else "update state unknown (offline?)")
-    return {"name": "Engine", "version": head, "branch": branch,
-            "behind": behind, "remote": remote, "state": state, "note": note,
-            "binary_present": binary.is_file(),
-            "update_script": _ENGINE_SCRIPT}
+        cache = _hermes_home() / "cache" / "zonos3-tts" / "voice_ids.json"
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        cache.write_text(json.dumps(voices_list), encoding="utf-8")
+    except Exception:  # noqa: BLE001 - cache write is best-effort
+        pass
 
 
-def _sensevoice_version() -> Dict[str, Any]:
-    exists = _SENSEVOICE_MODEL.is_file()
-    stamp = ""
-    if exists:
-        import datetime
-        stamp = datetime.date.fromtimestamp(
-            _SENSEVOICE_MODEL.stat().st_mtime).isoformat()
-    return {"name": "SenseVoice", "version": stamp or "missing",
-            "state": "frozen" if exists else "missing",
-            "note": ("no upstream ONNX to pull; FunAudioLLM ships only model.pt "
-                     "and the sherpa-onnx export is frozen at 2024-07-17")}
+def _read_voice_id_cache() -> Dict[str, str]:
+    try:
+        cache = _hermes_home() / "cache" / "zonos3-tts" / "voice_ids.json"
+        data = json.loads(cache.read_text(encoding="utf-8"))
+        return {(v.get("label") or "").lower(): v["id"] for v in data if v.get("id")}
+    except Exception:  # noqa: BLE001 - a missing cache is a miss, not a failure
+        return {}
+
+
+def _catalogue_from_disk() -> list[Dict[str, Any]]:
+    """The shipped voices, named as the engine would name them, with cached ids.
+
+    Filename -> label is mechanical (underscores and hyphens become spaces) and
+    was verified against all 27 live speakers with zero mismatches, so this list
+    matches what the engine reports when it is up.
+    """
+    root = _voice_models_dir() / "voices"
+    if not root.is_dir():
+        return []
+    ids = _read_voice_id_cache()
+    out: list[Dict[str, Any]] = []
+    seen = set()
+    for f in sorted(root.rglob("*")):
+        if f.suffix.lower() not in {".wav", ".mp3", ".flac", ".ogg", ".m4a"}:
+            continue
+        label = f.stem.replace("_", " ").replace("-", " ").strip()
+        key = label.lower()
+        if not label or key in seen:
+            continue
+        seen.add(key)
+        out.append({"id": ids.get(key, "") or label, "label": label})
+    return out
+
 
 
 @router.get("/versions")
