@@ -131,7 +131,7 @@ function VoicePicker({ ctx, status }) {
   const openCatalogue = () => {
     try {
       window.hermesDesktop?.openExternal?.(
-        data.catalogue_url || "https://projects.laion.ai/moss-reference-voice-taxonomy/")
+        data.catalogue_url || "https://ttslibrary.com/voices?language=English&gender=Female")
     } catch {
       /* no bridge in a plain browser */
     }
@@ -192,7 +192,7 @@ function VoicePicker({ ctx, status }) {
         },
         children: [
           jsx(Codicon, { name: "link-external", className: "mr-2 text-xs" }),
-          data.catalogue_label || "Browse voices by style"
+          data.catalogue_label || "Browse voices (TTS Library)"
         ]
       }),
       note

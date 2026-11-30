@@ -485,14 +485,17 @@ def settings(payload: Dict[str, Any]) -> Any:
 # by cloning one clip from each and transcribing the result.
 # The one link the chip carries.
 #
-# Chosen because it is the only corpus organised by PERCEPTUAL STYLE rather than
-# by speaker name: 500 voices in 24 measured groups ("Polished Broadcast
-# Masculine · Authoritative", "Whispered Feminine Narrator · Calm ASMR"), each
-# record carrying tags, register and casting directions in one JSON manifest. The
-# name-list corpora (LibriTTS 995, Voice-Zero 154, Open Swara 867) are larger but
-# you have to audition them blind; noted here so the trade-off is not lost.
-CATALOGUE_URL = "https://projects.laion.ai/moss-reference-voice-taxonomy/"
-CATALOGUE_LABEL = "Browse voices by style (500, CC-BY)"
+# A hosted, filterable voice library: the page previews each voice and offers a
+# downloadable MP3, which is exactly what the picker's "Local clip" group wants
+# (drop the downloaded file into the gallery folder and it shows up). The link
+# lands on the English/female filter for a quick start; the page itself lets you
+# change language, gender, accent and provider without another plugin update.
+#
+# The former MOSS style taxonomy (500 voices in 24 perceptual-style groups,
+# CC-BY) was organised more interestingly, but it had no playable previews and
+# no one-click download, so the chip now points here instead.
+CATALOGUE_URL = "https://ttslibrary.com/voices?language=English&gender=Female"
+CATALOGUE_LABEL = "Browse voices (TTS Library)"
 
 # Downloaded clips live here. A user drops a file in and it shows up; the picker
 # never fetches anything itself.
