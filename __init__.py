@@ -3455,8 +3455,15 @@ def _register_emotion_tools(ctx, pipeline: "EmotionPipeline") -> None:  # noqa: 
     session.
     """
 
-    def _emotion_tool(audio_path: str = "", clear: bool = False, **_ignored) -> str:
+    def _emotion_tool(args: dict | None = None, *, audio_path: str = "", clear: bool = False,
+                      **_ignored) -> str:
         import json as _json
+        # The registry dispatches ``handler(args_dict, **context)`` — the schema
+        # arguments arrive positionally as a dict, never as keywords. Accept both
+        # shapes so the tool stays callable from the dashboard and tests too.
+        given = args if isinstance(args, dict) else {}
+        audio_path = str(given.get("audio_path") or audio_path or "")
+        clear = bool(given.get("clear", clear))
         if clear:
             pipeline.provider.clear_emotion()
             return _json.dumps({"ok": True, "cleared": True})
@@ -3467,8 +3474,9 @@ def _register_emotion_tools(ctx, pipeline: "EmotionPipeline") -> None:  # noqa: 
             return _json.dumps({"ok": False, "error": f"no such file: {audio_path}"})
         return _json.dumps(pipeline.observe_audio(p))
 
-    def _state_tool(**_ignored) -> str:
+    def _state_tool(args: dict | None = None, **_ignored) -> str:
         import json as _json
+        # Same dispatch contract as ``_emotion_tool``: one positional args dict.
         return _json.dumps({"ok": True, **pipeline.snapshot()})
 
     try:

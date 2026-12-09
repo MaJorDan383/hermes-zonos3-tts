@@ -464,6 +464,60 @@ if _engine_was_up:
     except Exception as _exc:  # noqa: BLE001 - report, do not hide
         check("engine restored to its prior state", False, f"{type(_exc).__name__}: {_exc}")
 
+print("\n== emotion tools accept the registry's dispatch shape ==")
+# The registry calls ``handler(args_dict, **context)`` — the schema arguments
+# arrive as ONE positional dict, never as keywords. Handlers declared as
+# ``def tool(audio_path="", ...)`` therefore failed at runtime with
+# "takes 0 positional arguments but 1 was given" while every manifest check
+# passed, because nothing exercised the call shape. Fake pipeline: no engine,
+# no side effects.
+class _Ctx:
+    def __init__(self):
+        self.tools = {}
+
+    def register_tool(self, name, toolset, schema, handler, **kw):
+        self.tools[name] = handler
+
+
+class _Prov:
+    def __init__(self):
+        self.cleared = 0
+
+    def clear_emotion(self):
+        self.cleared += 1
+
+
+class _Pipe:
+    def __init__(self):
+        self.provider = _Prov()
+        self.seen = []
+
+    def observe_audio(self, p):
+        self.seen.append(str(p))
+        return {"ok": True, "emotion": "happy", "intensity": 1.2, "text": "probe"}
+
+    def snapshot(self):
+        return {"emotion": "happy", "intensity": 1.2, "pending": True}
+
+
+_ctx, _pipe = _Ctx(), _Pipe()
+m._register_emotion_tools(_ctx, _pipe)
+check("both emotion tools registered",
+      set(_ctx.tools) == {"sensevoice_emotion", "voice_emotion_state"}, str(sorted(_ctx.tools)))
+_state = json.loads(_ctx.tools["voice_emotion_state"]({}, task_id="t1", session_id="s1"))
+check("voice_emotion_state survives a positional args dict",
+      _state.get("ok") is True and _state.get("emotion") == "happy", str(_state))
+_wav = _write_wav([0.2] * 4000)
+_emo = json.loads(_ctx.tools["sensevoice_emotion"]({"audio_path": str(_wav)}, task_id="t1"))
+check("sensevoice_emotion reads audio_path from the args dict",
+      _emo.get("ok") is True and _pipe.seen[-1] == str(_wav), str(_emo))
+_clr = json.loads(_ctx.tools["sensevoice_emotion"]({"clear": True}))
+check("clear flag honoured through the args dict",
+      _clr.get("cleared") is True and _pipe.provider.cleared == 1, str(_clr))
+_miss = json.loads(_ctx.tools["sensevoice_emotion"]({}))
+check("missing audio_path is a clean error, not a TypeError",
+      _miss.get("ok") is False and "audio_path" in _miss.get("error", ""), str(_miss))
+
 print()
 if fails:
     print("FAILURES:", fails)
