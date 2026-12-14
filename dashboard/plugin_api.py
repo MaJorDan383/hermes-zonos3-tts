@@ -640,6 +640,50 @@ def _catalogue_from_disk() -> list[Dict[str, Any]]:
     return out
 
 
+_PLUGIN_REPO = Path(__file__).resolve().parent.parent
+
+
+def _git(repo: Path, *args: str, timeout: float = 25.0) -> Optional[str]:
+    """Run git in *repo*; None on any failure (missing repo, no git, offline)."""
+    try:
+        if not (repo / ".git").exists():
+            return None
+        out = subprocess.run(["git", "-C", str(repo), *args],
+                             capture_output=True, text=True, timeout=timeout,
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                             if os.name == "nt" else 0)
+        return out.stdout.strip() if out.returncode == 0 else None
+    except Exception:  # noqa: BLE001 - a version probe must never raise
+        return None
+
+
+def _plugin_version() -> Dict[str, Any]:
+    version = ""
+    # A plain line scan, not a YAML parse: the dashboard process may not have
+    # PyYAML, and a version string does not need a parser. Strips the quotes a
+    # hand-edited yaml often carries.
+    try:
+        text = (_PLUGIN_REPO / "plugin.yaml").read_text(encoding="utf-8")
+        for line in text.splitlines():
+            if line.startswith("version:"):
+                version = line.split(":", 1)[1].strip().strip('"').strip("'")
+                break
+    except Exception:  # noqa: BLE001
+        pass
+    if not version:
+        # plugin.yaml is two levels up from dashboard/. If that path ever moves,
+        # fall back to the installed copy's manifest.
+        try:
+            man = json.loads((_PLUGIN_REPO / "dashboard" / "manifest.json")
+                             .read_text(encoding="utf-8"))
+            version = str(man.get("version") or "")
+        except Exception:  # noqa: BLE001
+            pass
+    head = _git(_PLUGIN_REPO, "rev-parse", "--short", "HEAD")
+    return {"name": "Plugin", "version": version or head or "unknown",
+            "commit": head, "state": "ok" if version else "unknown",
+            "note": "auto-updated by Hermes from its git origin"}
+
 
 @router.get("/versions")
 def versions(fetch: int = 0) -> Dict[str, Any]:
