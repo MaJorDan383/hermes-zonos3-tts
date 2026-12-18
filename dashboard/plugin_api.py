@@ -685,6 +685,82 @@ def _plugin_version() -> Dict[str, Any]:
             "note": "auto-updated by Hermes from its git origin"}
 
 
+def _runtime_dir() -> Path:
+    """The engine's build dir, read the way ``_voice_models_dir`` reads its own setting."""
+    try:
+        from hermes_cli import config as _config
+        raw = _config.load_config() or {}
+        ent = ((raw.get("plugins") or {}).get("entries") or {}).get(_PLUGIN_ID) or {}
+        settings = ent.get("settings") or {}
+        if settings.get("runtime_dir"):
+            return Path(str(settings["runtime_dir"]))
+    except Exception:  # noqa: BLE001 - a version probe must never raise
+        pass
+    return _hermes_home() / "runtime" / _PLUGIN_ID
+
+
+def _git_root(start: Path) -> Path:
+    """The checkout *start* belongs to: the nearest ancestor holding a ``.git`` (a linked worktree
+    carries a file there). A build dir like ``servers/ggml/build-cuda`` has none of its own, so the
+    engine's identity is the repository it was built from. *start* itself when nothing higher has one.
+    """
+    for candidate in (start, *start.parents):
+        if (candidate / ".git").exists():
+            return candidate
+    return start
+
+
+def _engine_version(fetch: bool = False) -> Dict[str, Any]:
+    """The engine layer: the build dir's git identity, plus its position against upstream.
+
+    ``?fetch=1`` pays for the upstream fetch so the chip's behind-count is real; the default
+    poll stays local, like every other call on this route.
+    """
+    folder = _runtime_dir()
+    repo = _git_root(folder)
+    commit = _git(repo, "rev-parse", "--short", "HEAD")
+    if not commit:
+        return {"name": "Engine", "version": "unknown", "commit": "", "state": "unknown",
+                "note": f"no git checkout at {folder}"}
+    state = "ok"
+    if _git(repo, "status", "--porcelain"):  # "" = clean; None means the probe itself failed
+        state = "dirty"
+    note = ""
+    if fetch:
+        _git(repo, "fetch", "--quiet", timeout=60.0)
+        behind = _git(repo, "rev-list", "--count", "HEAD..@{u}")
+        ahead = _git(repo, "rev-list", "--count", "@{u}..HEAD")
+        if behind is not None:
+            note = f"{behind} behind, {ahead or '0'} ahead of upstream"
+    return {"name": "Engine", "version": commit, "commit": commit, "state": state,
+            "note": note or f"built from {repo}"}
+
+
+def _sensevoice_version() -> Dict[str, Any]:
+    """The SenseVoice STT layer: which engine and which model files back it."""
+    engine, folder = "onnx", Path.home() / ".dsh" / "speech-to-text" / "sensevoice" / "models" / "sensevoice-onnx"
+    try:
+        from hermes_cli import config as _config
+        raw = _config.load_config() or {}
+        ent = ((raw.get("plugins") or {}).get("entries") or {}).get(_PLUGIN_ID) or {}
+        settings = ent.get("settings") or {}
+        engine = str(settings.get("sensevoice_engine") or "onnx")
+        if settings.get("sensevoice_model_dir"):
+            folder = Path(str(settings["sensevoice_model_dir"]))
+    except Exception:  # noqa: BLE001 - a version probe must never raise
+        pass
+    models = sorted(path.name for path in folder.glob("*.onnx")) if folder.is_dir() else []
+    return {"name": "SenseVoice", "version": engine, "commit": "", "state": "ok" if models else "missing",
+            "note": ", ".join(models) if models else f"no ONNX model in {folder}"}
+
+
+#: The chip polls this route every couple of seconds and the probes shell out to git
+#: (~0.7 s measured), so a plain poll is served from a short-lived cache. ``?fetch=1`` is the
+#: explicit "check upstream" action and always recomputes.
+_VERSIONS_TTL_SECONDS = 60.0
+_versions_cache: Dict[str, Any] = {"at": 0.0, "payload": None}
+
+
 @router.get("/versions")
 def versions(fetch: int = 0) -> Dict[str, Any]:
     """Version + update state for the three layers.
@@ -693,8 +769,15 @@ def versions(fetch: int = 0) -> Dict[str, Any]:
     behind-count is accurate. The default does not touch the network: the chip
     polls, and a status poll must stay cheap.
     """
-    return {"ok": True, "items": [
+    if not fetch:
+        cached = _versions_cache
+        if cached["payload"] is not None and (time.monotonic() - cached["at"]) < _VERSIONS_TTL_SECONDS:
+            return cached["payload"]
+    payload: Dict[str, Any] = {"ok": True, "items": [
         _plugin_version(),
         _engine_version(fetch=bool(fetch)),
         _sensevoice_version(),
     ]}
+    if not fetch:
+        _versions_cache.update(at=time.monotonic(), payload=payload)
+    return payload
