@@ -137,6 +137,30 @@ function VoicePicker({ ctx, status }) {
     }
   }
 
+  // Open the samples (local clips) folder in the OS file manager. `gallery_dir`
+  // comes from /voices; the desktop bridge's openDir creates the folder if it
+  // does not exist yet, so the link works before the first clip is downloaded.
+  const openSamples = () => {
+    const folder = data.gallery_dir || ""
+    setNote("")
+    const bridge = window.hermesDesktop
+    if (bridge && typeof bridge.openDir === "function") {
+      bridge
+        .openDir(folder)
+        .then((res) => {
+          if (res && res.ok === false) {
+            setNote(res.error || "Could not open the samples folder")
+          } else {
+            setNote("Opened the samples folder")
+          }
+        })
+        .catch((err) =>
+          setNote(String((err && err.message) || err || "Could not open the samples folder")))
+      return
+    }
+    setNote(folder ? `Samples folder: ${folder}` : "Samples folder path unavailable")
+  }
+
   if (voices.error) {
     return jsx("div", {
       className: NOTE,
@@ -193,6 +217,17 @@ function VoicePicker({ ctx, status }) {
         children: [
           jsx(Codicon, { name: "link-external", className: "mr-2 text-xs" }),
           data.catalogue_label || "Browse voices (TTS Library)"
+        ]
+      }),
+      jsx(DropdownMenuItem, {
+        title: data.gallery_dir || undefined,
+        onSelect: (e) => {
+          if (e && e.preventDefault) e.preventDefault()
+          openSamples()
+        },
+        children: [
+          jsx(Codicon, { name: "folder-opened", className: "mr-2 text-xs" }),
+          "Open samples folder"
         ]
       }),
       note
@@ -318,40 +353,12 @@ function ZonosChip({ ctx }) {
         align: 'end',
         className: 'w-64',
         children: [
-          jsx('div', { className: MENU_LABEL, children: 'ZONOS3-Mini engine' }),
+          // Failures are the only status text the menu carries; state details
+          // stay in GET /api/plugins/zonos3-tts/status for logs and probes.
           offline
             ? jsx('div', { className: NOTE, children: `No agent reporting: ${state.reason}` })
-            : jsx('div', {
-              className: `${NOTE} space-y-1`,
-              children: [
-                jsx('div', {
-                  children: `State: ${state.tts}${state.tts_leased ? ' (leased)' : ''}`
-                }),
-                state.ok && state.pid
-                  ? jsx('div', { children: `Process: ${state.pid}` })
-                  : null,
-                state.ok
-                  ? jsx('div', { children: `Voice: ${state.voice || '—'}` })
-                  : null,
-                state.ok
-                  ? jsx('div', {
-                    children: state.streams_pcm
-                      ? `Streaming: native ${state.stream_sample_rate} Hz`
-                      : 'Streaming: per-sentence (buffered)'
-                  })
-                  : null,
-                state.ok && state.stt
-                  ? jsx('div', {
-                    children: `STT: ${state.stt.loaded ? 'loaded' : 'unloaded'}`
-                      + ` (${state.stt.engine || 'onnx'}, CPU)`
-                  })
-                  : null,
-                state.ok && state.last_error
-                  ? jsx('div', { children: `Last error: ${state.last_error}` })
-                  : null
-              ]
-            }),
-          jsx(DropdownMenuSeparator, {}),
+            : null,
+          offline ? jsx(DropdownMenuSeparator, {}) : null,
           jsx('div', { className: MENU_LABEL, children: 'Voice' }),
           jsx(VoicePicker, { ctx, status: state }),
           jsx(DropdownMenuSeparator, {}),
