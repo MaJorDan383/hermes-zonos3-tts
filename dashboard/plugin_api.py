@@ -565,6 +565,7 @@ def voices() -> Dict[str, Any]:
             "local": _local_clips(),
             "catalogue_url": CATALOGUE_URL,
             "catalogue_label": CATALOGUE_LABEL,
+            "samples_dir": str(_voice_samples_dir()),
             "gallery_dir": str(_gallery_root())}
 
 
@@ -615,6 +616,11 @@ def _read_voice_id_cache() -> Dict[str, str]:
         return {}
 
 
+def _voice_samples_dir() -> Path:
+    """The shipped voice samples folder (the engine's --tts-default-voices-dir)."""
+    return _voice_models_dir() / "voices"
+
+
 def _catalogue_from_disk() -> list[Dict[str, Any]]:
     """The shipped voices, named as the engine would name them, with cached ids.
 
@@ -622,7 +628,7 @@ def _catalogue_from_disk() -> list[Dict[str, Any]]:
     was verified against all 27 live speakers with zero mismatches, so this list
     matches what the engine reports when it is up.
     """
-    root = _voice_models_dir() / "voices"
+    root = _voice_samples_dir()
     if not root.is_dir():
         return []
     ids = _read_voice_id_cache()

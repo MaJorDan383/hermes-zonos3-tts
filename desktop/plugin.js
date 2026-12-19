@@ -137,11 +137,14 @@ function VoicePicker({ ctx, status }) {
     }
   }
 
-  // Open the samples (local clips) folder in the OS file manager. `gallery_dir`
-  // comes from /voices; the desktop bridge's openDir creates the folder if it
-  // does not exist yet, so the link works before the first clip is downloaded.
+  // Open the shipped voice samples folder in the OS file manager. `samples_dir`
+  // comes from /voices (models/zonos3-mini/voices, where the existing clips
+  // live); gallery_dir is only the fallback for a backend that predates
+  // samples_dir. The desktop bridge's openDir opens it (and creates it if gone).
+  const samplesFolder = () => data.samples_dir || data.gallery_dir || ""
+
   const openSamples = () => {
-    const folder = data.gallery_dir || ""
+    const folder = samplesFolder()
     setNote("")
     const bridge = window.hermesDesktop
     if (bridge && typeof bridge.openDir === "function") {
@@ -220,7 +223,7 @@ function VoicePicker({ ctx, status }) {
         ]
       }),
       jsx(DropdownMenuItem, {
-        title: data.gallery_dir || undefined,
+        title: samplesFolder() || undefined,
         onSelect: (e) => {
           if (e && e.preventDefault) e.preventDefault()
           openSamples()
