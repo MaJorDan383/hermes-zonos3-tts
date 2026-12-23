@@ -342,6 +342,12 @@ def unload() -> Any:
     Refused while a surface holds a lease: unloading then would leave a live
     lease pointing at a dead engine, and the next utterance would pay a cold
     start mid-sentence.
+
+    The snapshot's ``tts``/``pid`` is only a hint: a live engine can be missing
+    from it (e.g. a server the local-voice bridge spawned, which the plugin's
+    supervisor never owned, so its state file still says ``unloaded``). The OS
+    process table is the truth, exactly as in :func:`status` — otherwise this
+    route answers "already unloaded" and silently no-ops while 1919 serves.
     """
     state = _read_state()
     why = _staleness(state)
@@ -355,12 +361,20 @@ def unload() -> Any:
             "error": "engine is leased by a speaking surface; release it first",
         }, status_code=409)
 
-    tts = state.get("tts")
-    if tts in ("unloaded", "idle") and not state.get("pid"):
+    pids = _query_engine_pids()
+    if not pids:
         # Nothing resident: report the honest state rather than queueing a
         # request that would have nothing to do.
-        return {"ok": True, "state": tts, "already": True,
-                "message": "engine is not loaded"}
+        tts = state.get("tts")
+        return {"ok": True, "state": tts if tts in ("unloaded", "idle") else "unloaded",
+                "already": True, "message": "engine is not loaded"}
+
+    reported = state.get("pid")
+    try:
+        reported = int(reported or 0)
+    except (TypeError, ValueError):
+        reported = 0
+    pid = reported if reported in pids else min(pids)
 
     try:
         path = _state_path().parent
@@ -374,7 +388,7 @@ def unload() -> Any:
         return JSONResponse({"ok": False, "error": f"could not queue unload: {exc}"},
                             status_code=500)
 
-    return {"ok": True, "state": tts, "queued": True,
+    return {"ok": True, "state": "warm", "pid": pid, "queued": True,
             "message": "unload requested; the engine stops within a couple of seconds"}
 
 
