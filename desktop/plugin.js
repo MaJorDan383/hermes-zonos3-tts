@@ -389,7 +389,7 @@ function ZonosChip({ ctx }) {
               children: (() => {
                 const e = (versions.data.items || []).find((i) => i.state === 'behind')
                 return `Engine is ${e.behind} commit(s) behind and needs a REBUILD. `
-                  + `Run: bash ~/AppData/Local/hermes/${e.update_script}`
+                  + `Run: bash ~/.hermes/${e.update_script} (Windows: ~/AppData/Local/hermes)`
               })()
             })
             : jsx('div', {

@@ -829,7 +829,7 @@ def _trim_stack(text: str) -> str:
     return "\n".join(interesting[-8:] or lines[-6:])
 
 
-def _engine_processes(image: str = "zonos3-server.exe") -> list[tuple[int, int]]:
+def _engine_processes(image: str = "zonos3-server.exe" if os.name == "nt" else "zonos3-server") -> list[tuple[int, int]]:
     """``[(pid, parent_pid)]`` for every running process matching *image*.
 
     Native, for the same reason ``_pid_running`` is: the alternatives are
@@ -888,7 +888,7 @@ def _engine_processes(image: str = "zonos3-server.exe") -> list[tuple[int, int]]
         return []
 
 
-def _engine_parent_pid(image: str = "zonos3-server.exe") -> Optional[int]:
+def _engine_parent_pid(image: str = "zonos3-server.exe" if os.name == "nt" else "zonos3-server") -> Optional[int]:
     """Pid of the process that actually parented the engine, or None.
 
     Used to test whether an owner *record* is telling the truth. The engine can
@@ -3027,8 +3027,14 @@ def _plugin_root() -> Path:
 def _default_runtime_dir() -> Path:
     """Where the built zonos3-server lives: the plugin's own runtime/, else the checkout."""
     name = "zonos3-server.exe" if os.name == "nt" else "zonos3-server"
-    for candidate in (_plugin_root() / "runtime",
-                      Path(r"C:\Users\MaJor\Github\ZONOS3-Mini\servers\ggml\build-cuda")):
+    candidates = [
+        _plugin_root() / "runtime",
+        Path.home() / "Github" / "ZONOS3-Mini" / "servers" / "ggml" / "build-cuda",
+        Path.home() / "Github" / "ZONOS3-Mini" / "servers" / "ggml" / "build-metal",
+        Path.home() / "Github" / "ZONOS3-Mini" / "servers" / "ggml" / "build-linux",
+        Path.home() / ".local" / "share" / "zonos3",
+    ]
+    for candidate in candidates:
         if (candidate / name).is_file():
             return candidate
     return _plugin_root() / "runtime"

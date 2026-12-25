@@ -123,7 +123,7 @@ def _read_state() -> Dict[str, Any]:
 
 def _engine_image() -> str:
     """The server image name, from the plugin declaration (name, not a guess)."""
-    return "zonos3-server.exe"
+    return "zonos3-server.exe" if os.name == "nt" else "zonos3-server"
 
 
 def _query_engine_pids() -> set[int]:
