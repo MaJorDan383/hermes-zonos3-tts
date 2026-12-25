@@ -3025,19 +3025,23 @@ def _plugin_root() -> Path:
 
 
 def _default_runtime_dir() -> Path:
-    """Where the built zonos3-server lives: the plugin's own runtime/, else the checkout."""
+    """Where the built zonos3-server lives: the plugin's own runtime/, else the checkout.
+
+    Discovered by glob rather than guessed build-dir names: any ``build*/``
+    under the ggml checkout and anything under ``~/.local/share/zonos3``.
+    """
     name = "zonos3-server.exe" if os.name == "nt" else "zonos3-server"
-    candidates = [
-        _plugin_root() / "runtime",
-        Path.home() / "Github" / "ZONOS3-Mini" / "servers" / "ggml" / "build-cuda",
-        Path.home() / "Github" / "ZONOS3-Mini" / "servers" / "ggml" / "build-metal",
-        Path.home() / "Github" / "ZONOS3-Mini" / "servers" / "ggml" / "build-linux",
-        Path.home() / ".local" / "share" / "zonos3",
-    ]
-    for candidate in candidates:
-        if (candidate / name).is_file():
-            return candidate
-    return _plugin_root() / "runtime"
+    plugin_runtime = _plugin_root() / "runtime"
+    if (plugin_runtime / name).is_file():
+        return plugin_runtime
+    ggml = Path.home() / "Github" / "ZONOS3-Mini" / "servers" / "ggml"
+    builds = sorted(ggml.glob(f"build*/{name}"))
+    if builds:
+        return builds[0].parent
+    installed = sorted((Path.home() / ".local" / "share" / "zonos3").rglob(name))
+    if installed:
+        return installed[0].parent
+    return plugin_runtime
 
 
 def _warm_plugin_discovery() -> None:
