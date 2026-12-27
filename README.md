@@ -101,8 +101,25 @@ hermes config set stt.provider sensevoice
 The script fetches `model.int8.onnx`, `tokens.txt` and the Silero VAD export
 into `$HERMES_HOME/models/` (each file checked against a pinned SHA-256) — no
 PyTorch, no `funasr`, no separate STT server. Skip this step and the plugin still
-does TTS; emotion detection and the `sensevoice` STT provider simply report
-"weights missing".
+does TTS; emotion detection and the `sensevoice` STT provider simply report "weights missing".
+
+**5. Voice sidecars (optional but recommended).** Every clip in
+`$HERMES_HOME/models/zonos3-mini/voices` can carry two sidecars,
+`<stem>.embedding.npy` (float32 `[192]`) and `<stem>.codes.npy` (int32
+`[N,10]`). Bundled voices ship them; clips you drop in later do not. Without
+them a voice still speaks through emotion controls only — it misses
+`pitch.pitch_range` dynamic-range shaping. Run the auto-generator:
+
+```bash
+python scripts/gen_voice_sidecars.py          # sidecars for every clip without them
+python scripts/gen_voice_sidecars.py --check  # report only; change nothing
+python scripts/gen_voice_sidecars.py --force  # regenerate all sidecars
+```
+
+It runs the engine's own encoders (`spk-encoder-cli`, `zac-encoder-cli` with
+`zac-encoder.gguf` + `ssl-teacher.gguf`) locally — nothing downloaded at
+runtime, nothing goes through pip. Sidecars are picked up by the running
+server on the next voice lookup, so no restart is needed.
 
 ## Settings
 
