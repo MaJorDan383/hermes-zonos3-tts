@@ -1,9 +1,16 @@
 """SenseVoice-small speech recognition for the ZONOS3 voice loop.
 
-Runs the **int8 ONNX export already on this machine** (``~/.dsh/speech-to-text/
-sensevoice/models/sensevoice-onnx``), so nothing is downloaded and no PyTorch
-checkpoint is loaded. Two backends drive the same two files
-(``model.int8.onnx`` + ``tokens.txt``):
+Runs the **int8 ONNX export** of SenseVoice-small (``model.int8.onnx`` +
+``tokens.txt``, ~239 MB) on CPU through ``onnxruntime``, so no PyTorch checkpoint
+is loaded and no second runtime is needed. The weights are looked up in
+
+* an explicit ``model_dir`` / ``sensevoice_model_dir`` setting,
+* ``$SENSEVOICE_ONNX_DIR``,
+* ``$HERMES_HOME/models/sensevoice-onnx`` (what ``scripts/setup_sensevoice.py``
+  fills — the standalone install, next to the ZONOS3 GGUF weights),
+* the legacy ``~/.dsh/speech-to-text/sensevoice/models/sensevoice-onnx`` copy,
+
+first match wins. Two backends drive the same two files:
 
 ``onnx`` (default)
     A bare ``onnxruntime`` session plus the Kaldi-style frontend reproduced in
@@ -92,9 +99,47 @@ N_FFT = 512
 PREEMPH = 0.97
 LFR_M, LFR_N = 7, 6
 
-# Default location of the shared ONNX weights. Deliberately a *reference*, not a
-# copy: the point of using this build is to avoid a second 231 MB model on disk.
-DEFAULT_MODEL_DIR = Path.home() / ".dsh" / "speech-to-text" / "sensevoice" / "models" / "sensevoice-onnx"
+# Where the SenseVoice weights come from. The plugin owns a directory under
+# $HERMES_HOME/models (beside the ZONOS3 GGUF weights) that
+# scripts/setup_sensevoice.py fills; a copy left over from another speech
+# frontend under ~/.dsh is still picked up so an existing install keeps working.
+# Order: explicit argument -> SENSEVOICE_ONNX_DIR -> owned dir -> legacy dir;
+# the first directory that actually holds both files wins, else the owned path
+# is returned so the error message names where setup would put them.
+SENSEVOICE_SUBDIR = "sensevoice-onnx"
+LEGACY_MODEL_DIRS = (
+    Path.home() / ".dsh" / "speech-to-text" / "sensevoice" / "models" / "sensevoice-onnx",
+)
+
+
+def models_root() -> Path:
+    """``$HERMES_HOME/models`` — the same place the ZONOS3 GGUF weights live."""
+    return Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes")) / "models"
+
+
+def _has_weights(folder: Path) -> bool:
+    return (folder / "model.int8.onnx").is_file() and (folder / "tokens.txt").is_file()
+
+
+def default_model_dir() -> Path:
+    """Standalone install directory, or an existing (legacy) copy if present."""
+    owned = models_root() / SENSEVOICE_SUBDIR
+    if _has_weights(owned):
+        return owned
+    for legacy in LEGACY_MODEL_DIRS:
+        if _has_weights(legacy):
+            return legacy
+    return owned
+
+
+def default_vad_model() -> Path:
+    """Silero VAD model location, resolved the same way as the SenseVoice weights."""
+    return default_model_dir().parent / "silero" / "silero_vad.onnx"
+
+
+# Kept as a module constant for callers/tests that imported it. It is the
+# plugin-owned path, not a snapshot of what is on disk now.
+DEFAULT_MODEL_DIR = models_root() / SENSEVOICE_SUBDIR
 
 # `<|withitn|>` in this vocabulary (see module docstring): inverse text
 # normalisation on. `<|woitn|>` is 1 and silently strips all punctuation/digits.
@@ -103,6 +148,58 @@ TEXT_NORM_ON = 14
 # SenseVoice language ids for the `language` input. 0 is auto-detect, which is
 # what every caller gets unless it passes an explicit hint.
 _LANG_IDS = {"auto": 0, "zh": 1, "en": 2, "ja": 3, "ko": 4, "yue": 5}
+
+# Script gate for an explicit English hint. The language input alone is not a
+# guarantee: with ``language=en`` the CTC head still occasionally picks a CJK
+# piece for an English sound (`哇` for "wow", `面` for "I'm") because 15k of the
+# 25k vocab entries are CJK. Those pieces are all script-pure (no mixed
+# Latin+CJK token exists in the vocab), so an English-hinted decode can forbid
+# them outright and let the next-best Latin token win instead.
+_CJK_RANGES = (
+    (0x2E80, 0x2FDF),   # CJK radicals supplement, Kangxi radicals
+    (0x3000, 0x30FF),   # CJK symbols & punctuation, Hiragana, Katakana
+    (0x31F0, 0x31FF),   # Katakana phonetic extensions
+    (0x3400, 0x4DBF),   # CJK extension A
+    (0x4E00, 0x9FFF),   # CJK unified ideographs
+    (0xAC00, 0xD7AF),   # Hangul syllables
+    (0xF900, 0xFAFF),   # CJK compatibility ideographs
+    (0xFE30, 0xFE4F),   # CJK compatibility forms
+    (0xFF00, 0xFFEF),   # Halfwidth and fullwidth forms
+)
+
+
+def _is_cjk_char(ch: str) -> bool:
+    cp = ord(ch)
+    return any(lo <= cp <= hi for lo, hi in _CJK_RANGES)
+
+
+def _cjk_token_ids(vocab: dict[int, str]) -> list[int]:
+    """Ids of vocab pieces made only of CJK-script characters.
+
+    A piece counts when every character (ignoring the SentencePiece word-start
+    marker) is CJK. Control tokens like ``<|en|>`` and mixed pieces are never
+    included; the shipped vocab has no mixed pieces.
+    """
+    ids: list[int] = []
+    for idx, token in vocab.items():
+        if token.startswith("<|"):
+            continue
+        core = token.replace("▁", "").strip()
+        if core and all(_is_cjk_char(c) for c in core):
+            ids.append(idx)
+    return sorted(ids)
+
+
+def _mask_cjk_logits(logits, language: int, cjk_ids: list[int]):
+    """Forbid CJK pieces in the logits when the caller asked for English.
+
+    Returns the logits unchanged unless *language* is the explicit ``en`` id.
+    Mutates in place (the array is a fresh session output) and also returns it.
+    """
+    import numpy as np
+    if language == _LANG_IDS["en"] and len(cjk_ids):
+        logits[:, np.asarray(cjk_ids, dtype=np.int64)] = -np.inf
+    return logits
 
 # SenseVoice emotion labels -> the vocabulary this plugin maps onto ZONOS3.
 _EMOTIONS = ("NEUTRAL", "HAPPY", "SAD", "ANGRY", "FEARFUL", "DISGUSTED", "SURPRISED")
@@ -715,6 +812,7 @@ class _OnnxBackend:
             str(model_path), sess_options=opts, providers=["CPUExecutionProvider"])
         self.text_norm = TEXT_NORM_ON if use_itn else 1
         self._vocab = _load_vocab(tokens_path)
+        self._cjk_ids = _cjk_token_ids(self._vocab)
         self._vad_filter = vad_filter
         self._lock = threading.Lock()
 
@@ -750,6 +848,10 @@ class _OnnxBackend:
                 "language": np.array([int(language)], dtype=np.int32),
                 "text_norm": np.array([self.text_norm], dtype=np.int32),
             })[0][0]
+
+        # An explicit English hint must not decode CJK: the language input alone
+        # still lets a stray CJK piece win a frame (see _CJK_RANGES).
+        _mask_cjk_logits(logits, int(language), self._cjk_ids)
 
         vocab = self._vocab
         # Greedy CTC collapse. Id 0 is ``<unk>`` and doubles as the blank this
@@ -837,8 +939,12 @@ class SenseVoiceEmotion:
                  vad_threshold: float = 0.5, vad_neg_threshold: Optional[float] = None,
                  vad_min_speech_ms: int = 100, vad_min_silence_ms: int = 300,
                  vad_speech_pad_ms: int = 100):
-        self.model_dir = Path(model_dir or os.environ.get("SENSEVOICE_ONNX_DIR")
-                              or DEFAULT_MODEL_DIR)
+        if model_dir:
+            self.model_dir = Path(model_dir)
+        elif os.environ.get("SENSEVOICE_ONNX_DIR"):
+            self.model_dir = Path(os.environ["SENSEVOICE_ONNX_DIR"])
+        else:
+            self.model_dir = default_model_dir()
         self.enabled = enabled
         self._ffmpeg = ffmpeg
         self._engine = (engine or "onnx").strip().lower()
@@ -883,10 +989,21 @@ class SenseVoiceEmotion:
 
     @property
     def vad_model_path(self) -> Path:
-        """Silero VAD export: explicit override, else beside the SenseVoice weights."""
+        """Silero VAD export: explicit override, else beside the SenseVoice weights.
+
+        Falls back to the plugin-owned ``$HERMES_HOME/models/silero/`` copy when
+        the chosen model directory (e.g. a custom one) has no ``silero/``
+        sibling, so setting only ``sensevoice_model_dir`` never loses the VAD.
+        """
         if self._vad_model_path is not None:
             return self._vad_model_path
-        return self.model_dir.parent / DEFAULT_VAD_MODEL
+        beside = self.model_dir.parent / DEFAULT_VAD_MODEL
+        if beside.is_file():
+            return beside
+        owned = models_root() / DEFAULT_VAD_MODEL
+        if owned.is_file():
+            return owned
+        return beside
 
     def vad_available(self) -> bool:
         """True when the filter is enabled and its model file is present."""

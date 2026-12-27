@@ -16,17 +16,19 @@
 # Exit codes: 0 ok/no-op, 1 failed (old binary kept), 2 nothing to do.
 set -uo pipefail
 
-REPO="C:/Users/MaJor/Github/ZONOS3-Mini"
+REPO="${ZONOS3_REPO:-$HOME/Github/ZONOS3-Mini}"
 SRC="$REPO"
 BUILD="$SRC/servers/ggml/build-cuda"
 NEWBUILD="$SRC/servers/ggml/build-cuda-next"
 BIN="$BUILD/zonos3-server.exe"
 BAK="$BUILD/zonos3-server.exe.prev"
-MODEL="C:/Users/MaJor/AppData/Local/hermes/models/zonos3-mini"
+HERMES_HOME="${HERMES_HOME:-$HOME/.hermes}"
+HERMES_HOME="${HERMES_HOME//\\//}"        # git-bash: C:\x -> C:/x
+MODEL="${ZONOS3_MODEL_DIR:-$HERMES_HOME/models/zonos3-mini}"
 PORT=19191           # probe on an unused port, never 1919 (the live engine)
 # Per-run log: a single shared file meant an innocuous --check truncated a
 # running build's log, which is how a 20-minute build was misread as stalled.
-LOGDIR="C:/Users/MaJor/AppData/Local/hermes/cache/scratch"
+LOGDIR="${HERMES_HOME}/cache/scratch"
 mkdir -p "$LOGDIR"
 LOG="$LOGDIR/engine_update_$(date +%Y%m%d-%H%M%S).log"
 

@@ -80,7 +80,8 @@ check("a URL is not spelled out", _strip("See https://x/a?b=1 now.") == "See now
       _strip("See https://x/a?b=1 now."))
 check("symbol-only text is left alone", _strip("***") == "***", _strip("***"))
 
-RUNTIME = Path(r"C:\Users\MaJor\Github\ZONOS3-Mini\servers\ggml\build-cuda")
+RUNTIME = Path(os.environ.get("ZONOS3_RUNTIME")
+               or Path.home() / "Github" / "ZONOS3-Mini" / "servers" / "ggml" / "build-cuda")
 
 def supervisor(**kw):
     return m.EngineSupervisor(runtime_dir=RUNTIME,
@@ -157,6 +158,31 @@ try:
         check("modulated tone is not speechless", _sv._looks_like_speech(_speechy.astype(np.float32)))
 finally:
     pass
+
+print("\n== english hint forbids CJK tokens ==")
+# The language input alone still let a stray CJK piece win an English frame
+# (`哇` for "wow", `面` for "I'm"). The mask removes them from the logits.
+_vocab_p = Path(_det.model_dir) / "tokens.txt"
+if _vocab_p.is_file():
+    _voc = _sv._load_vocab(_vocab_p)
+    _cjk = _sv._cjk_token_ids(_voc)
+    _by_tok = {t: i for i, t in _voc.items()}
+    _cjk_set = set(_cjk)
+    check("english mask covers the CJK vocab", len(_cjk) > 10000, str(len(_cjk)))
+    check("mask includes 我 and excludes ▁the",
+          _by_tok.get("我") in _cjk_set and _by_tok.get("▁the") not in _cjk_set)
+    _fake = np.full((2, len(_voc)), -8.0, dtype=np.float32)
+    _fake[:, 0] = 0.0
+    _fake[0, _by_tok["我"]] = 6.0
+    _fake[0, _by_tok["▁the"]] = 4.0
+    _zh = _sv._mask_cjk_logits(_fake.copy(), language=1, cjk_ids=_cjk)
+    check("zh hint keeps the CJK token", int(_zh[0].argmax()) == _by_tok["我"])
+    _en = _sv._mask_cjk_logits(_fake.copy(), language=2, cjk_ids=_cjk)
+    check("en hint reroutes a CJK top token to the best Latin one",
+          int(_en[0].argmax()) == _by_tok["▁the"])
+    check("en hint leaves non-CJK frames alone", int(_en[1].argmax()) == 0)
+else:
+    print("  SKIP  tokens.txt missing:", _vocab_p)
 
 print("\n== silero vad ==")
 _vad_det = _sv.SenseVoiceEmotion()

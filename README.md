@@ -89,6 +89,21 @@ hermes config set plugins.entries.zonos3-tts.settings.voice Savannah
 hermes config set plugins.entries.zonos3-tts.settings.unload_after_seconds 300
 ```
 
+**4. SenseVoice — speech recognition + emotion (optional).** One 239 MB int8
+ONNX model, CPU-only through `onnxruntime` (already a Hermes dependency):
+
+```bash
+python scripts/setup_sensevoice.py
+hermes config set plugins.entries.zonos3-tts.settings.stt_enabled true
+hermes config set stt.provider sensevoice
+```
+
+The script fetches `model.int8.onnx`, `tokens.txt` and the Silero VAD export
+into `$HERMES_HOME/models/` (each file checked against a pinned SHA-256) — no
+PyTorch, no `funasr`, no separate STT server. Skip this step and the plugin still
+does TTS; emotion detection and the `sensevoice` STT provider simply report
+"weights missing".
+
 ## Settings
 
 | Key | Default | Meaning |
@@ -160,46 +175,44 @@ different problems.
     └─►  ZONOS3 controls    ──►  "how the answer sounds"      (prosody)
 ```
 
-### 1. Detection — no new download
+### 1. Detection — SenseVoice ONNX, CPU-only
 
-The plugin reuses the **int8 ONNX SenseVoice already on this machine**:
+The plugin runs the **int8 ONNX export of SenseVoice-small** itself:
 
 ```
-~/.dsh/speech-to-text/sensevoice/models/sensevoice-onnx/
+$HERMES_HOME/models/sensevoice-onnx/
     model.int8.onnx   (239 MB)
     tokens.txt
+$HERMES_HOME/models/silero/silero_vad.onnx   (1.8 MB, VAD)
 ```
 
-It is *referenced*, not copied — that is the whole point of using this build. The
-893 MB PyTorch checkpoint in Voxta's model folder is **not** used: it needs
-`torch` + `funasr` (`kaldi_native_fbank`, `torchaudio`) at runtime, and none of
-those are installed. The ONNX export takes the raw 560-dim fbank features
-directly, and `onnxruntime` is already a Hermes dependency, so
-`pip_dependencies` stays empty and **nothing is downloaded**.
+`scripts/setup_sensevoice.py` fills those (SHA-256 pinned). The ONNX export
+takes the raw 560-dim fbank features directly, and `onnxruntime` is already a
+Hermes dependency, so `pip_dependencies` stays empty: no PyTorch checkpoint, no
+`funasr` / `torchaudio` stack, no separate speech-recognition server.
 
-> **Do you need a separate SenseVoice download?** No. Verified working on the
-> existing copy: 6/6 real voice clips transcribed correctly and produced
-> *different* emotions (happy / angry / neutral). If that copy is ever removed,
-> the model comes from `csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17`
-> (int8 ONNX ≈ 234 MB) — but there is no reason to fetch it now.
+If you already have the two files elsewhere, they are **referenced, not copied** —
+point `sensevoice_model_dir` (or `SENSEVOICE_ONNX_DIR`) at the folder, and a copy
+left in the legacy `~/.dsh/speech-to-text/sensevoice/models/sensevoice-onnx`
+location is picked up automatically.
 
-#### Running it without Voxta
+#### Speech recognition without a separate STT server
 
 Set `stt_enabled: true` and `stt.provider: sensevoice` and this plugin is the
 speech-recognition engine too: one SenseVoice pass returns the transcript *and*
-the affect, so Voxta (and its 4–12 GB CUDA torch install) is not needed at all
-for voice input. Measured on this host, same audio, 3 s clip:
+the affect, so no other STT backend is needed for voice input. Measured on a
+3 s clip (RTX 4090 host, warm):
 
-| path | warm latency | notes |
+| engine | warm latency | notes |
 |---|---|---|
-| Voxta (`/api/transcription`, fp32 on CUDA) | ~350–510 ms | 11.8 s cold start, needs the server running |
-| this plugin, `sensevoice_engine: onnx` (default) | ~100–180 ms | no extra dependency, reports intensity |
-| this plugin, `sensevoice_engine: sherpa` | ~105 ms infer | needs `pip install sherpa-onnx` (28 MB) |
+| `sensevoice_engine: onnx` (default) | ~100–180 ms | no extra dependency, reports intensity |
+| `sensevoice_engine: sherpa` | ~105 ms infer | needs `pip install sherpa-onnx` (28 MB) |
 
-Accuracy is the same or better in places: Voxta's fp32 run transcribed a Chinese
-sample as `开放9至5.` (truncated, non-deterministic across runs) where this path
-returns `开饭时间早上9点至下午5点。`. Both engines miss the same word on one
-English clip (`gold` → `code`), which is int8 quantization, not the frontend.
+Accuracy is the same or better in places: the ONNX path returns
+`开饭时间早上9点至下午5点。` on a Chinese sample the fp32 PyTorch run transcribed as
+`开放9至5.` (truncated, non-deterministic across runs). Both engines miss the same
+word on one English clip (`gold` → `code`), which is int8 quantization, not the
+frontend.
 
 > **`text_norm` is a token id, not a flag.** The exported graph resolves
 > `language` and `text_norm` through an embedding table. It must be `14`
@@ -328,11 +341,11 @@ and `voice_emotion_state` (read the pending affect).
 | `ducking_factor` | `0.20` | Relative volume for other apps during speech (−14 dB) |
 | `ducking_watch` | `hermes.exe` | Process(es) whose audio activity triggers ducking |
 | `ducking_hold_off_seconds` | `1.2` | Keep ducking this long after speech stops |
-| `sensevoice_model_dir` | auto | Override the ONNX model directory |
+| `sensevoice_model_dir` | auto | Override the ONNX model directory. Auto: `$HERMES_HOME/models/sensevoice-onnx`, else a legacy `~/.dsh/speech-to-text/sensevoice/models/sensevoice-onnx` copy if present |
 | `sensevoice_engine` | `onnx` | `onnx` (no deps, reports intensity) or `sherpa` (needs `sherpa-onnx`, label only) |
 | `sensevoice_threads` | `2` | Decoding threads; 2 measured fastest on this i7-12700K |
 | `vad_enabled` | `true` | Silero VAD trims silence and gates out non-speech before recognition |
-| `vad_model_path` | auto | Override the Silero ONNX model (default `<sensevoice_model_dir>/../silero/silero_vad.onnx`) |
+| `vad_model_path` | auto | Override the Silero ONNX model (auto: `<sensevoice_model_dir>/../silero/silero_vad.onnx`, then `$HERMES_HOME/models/silero/silero_vad.onnx`) |
 | `vad_threshold` | `0.5` | Speech probability that opens a segment |
 | `vad_min_speech_ms` | `100` | Drop segments shorter than this (noise blips) |
 | `vad_min_silence_ms` | `300` | Pause length that closes a segment |
@@ -372,10 +385,14 @@ that falls below the segmenter's context floor is rescued by the heuristic rathe
 than eaten. `/status` and the chip payload report `vad.enabled`, `vad.available`,
 `vad.loaded` and `vad.last_error`.
 
-Like the SenseVoice weights, the model is a reference, not a copy: it loads from
-`~/.dsh/speech-to-text/sensevoice/models/silero/silero_vad.onnx` by default. Point
-`vad_model_path` elsewhere to use a different export, or set `vad_enabled: false`
-to use only the heuristic.
+Like the SenseVoice weights, the model is a reference, not a copy:
+`scripts/setup_sensevoice.py` puts it at `$HERMES_HOME/models/silero/silero_vad.onnx`,
+and the plugin loads it from `<sensevoice_model_dir>/../silero/silero_vad.onnx`
+(the standalone layout) or from the `$HERMES_HOME/models/silero/` copy when that
+sibling is absent. Point `vad_model_path` elsewhere to use a different export, or
+set `vad_enabled: false` to use only the heuristic. It must be the Silero **v4**
+export (inputs `input`, `sr`, `h`, `c`) — the v5+ single-`state` export is not
+compatible with this frontend.
 
 ### Emotion: what SenseVoice actually gives you
 

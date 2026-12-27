@@ -3198,7 +3198,8 @@ def register(ctx) -> None:  # noqa: ANN001 - host-provided plugin context
             except Exception:  # noqa: BLE001
                 pass
             _register_emotion_tools(ctx, pipeline)
-            state = "available" if detector.is_available() else "weights missing"
+            state = ("available" if detector.is_available() else
+                     f"weights missing at {detector.model_dir} — run scripts/setup_sensevoice.py")
             logger.info("zonos3-tts: emotion pipeline on (SenseVoice %s, auto=%s)",
                         state, _bool_setting(ctx, "emotion_auto", True))
         except Exception as exc:  # noqa: BLE001 - voice still works without affect

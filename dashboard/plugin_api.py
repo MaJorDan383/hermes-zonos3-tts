@@ -756,9 +756,24 @@ def _engine_version(fetch: bool = False) -> Dict[str, Any]:
             "note": note or f"built from {repo}"}
 
 
+def _default_sensevoice_dir() -> Path:
+    """Same resolution order as ``sensevoice.default_model_dir()``.
+
+    Kept as a small duplicate so this dashboard module stays importable without
+    the plugin directory on ``sys.path`` (the test suite loads it by path).
+    """
+    owned = _hermes_home() / "models" / "sensevoice-onnx"
+    if (owned / "model.int8.onnx").is_file() and (owned / "tokens.txt").is_file():
+        return owned
+    legacy = Path.home() / ".dsh" / "speech-to-text" / "sensevoice" / "models" / "sensevoice-onnx"
+    if (legacy / "model.int8.onnx").is_file() and (legacy / "tokens.txt").is_file():
+        return legacy
+    return owned
+
+
 def _sensevoice_version() -> Dict[str, Any]:
     """The SenseVoice STT layer: which engine and which model files back it."""
-    engine, folder = "onnx", Path.home() / ".dsh" / "speech-to-text" / "sensevoice" / "models" / "sensevoice-onnx"
+    engine, folder = "onnx", _default_sensevoice_dir()
     try:
         from hermes_cli import config as _config
         raw = _config.load_config() or {}
@@ -767,11 +782,14 @@ def _sensevoice_version() -> Dict[str, Any]:
         engine = str(settings.get("sensevoice_engine") or "onnx")
         if settings.get("sensevoice_model_dir"):
             folder = Path(str(settings["sensevoice_model_dir"]))
+        elif os.environ.get("SENSEVOICE_ONNX_DIR"):
+            folder = Path(os.environ["SENSEVOICE_ONNX_DIR"])
     except Exception:  # noqa: BLE001 - a version probe must never raise
         pass
     models = sorted(path.name for path in folder.glob("*.onnx")) if folder.is_dir() else []
     return {"name": "SenseVoice", "version": engine, "commit": "", "state": "ok" if models else "missing",
-            "note": ", ".join(models) if models else f"no ONNX model in {folder}"}
+            "note": ", ".join(models) if models else
+                    f"no ONNX model in {folder} — run scripts/setup_sensevoice.py"}
 
 
 #: The chip polls this route every couple of seconds and the probes shell out to git
