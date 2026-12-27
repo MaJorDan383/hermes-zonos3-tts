@@ -6,7 +6,7 @@ as a Hermes TTS provider named `zonos3`.
 
 - 44.1 kHz mono, 43 languages, zero-shot voice cloning
 - **~0.8 s** per spoken sentence on an RTX 4090 (RTF ≈ 0.19); backbone at 376 frames/s
-- Lease-driven: warms on the Read-aloud/mic lease or the composer's **Read replies aloud** switch, **unloads after an idle window**
+- Lease-driven: warms on the Read-aloud/mic lease or the composer's **Read replies aloud** switch (selected), **unloads immediately when that switch goes off** unless another lease or peer host still holds the engine; ordinary leases still use the idle window
 - **Emotion steering** wired for SenseVoice: `set_emotion("happy")` applies real prosody
 
 ## Why this engine
@@ -127,7 +127,7 @@ server on the next voice lookup, so no restart is needed.
 |---|---|---|
 | `voice` | — | Default voice: a name (`Savannah`, matched against `label`/filename), or a `default_…` id |
 | `unload_after_seconds` | `300` | Idle window before the server process is stopped. `0` = stop as soon as the last lease releases |
-| `warm_on_read_aloud` | `true` | Follow the composer's **Read replies aloud** switch (`hermes.desktop.autoSpeakReplies`): selected holds the engine warm, deselected arms the normal idle window. Works even when another `tts.provider` serves the speech (the host's tts-lease only reaches the configured provider) |
+| `warm_on_read_aloud` | `true` | Follow the composer's **Read replies aloud** switch (`hermes.desktop.autoSpeakReplies`): selected holds the engine warm; deselected unloads it immediately unless another lease source or peer host is using it. Works even when another `tts.provider` serves the speech (the host's tts-lease only reaches the configured provider) |
 | `emotion_aware` | `true` | Apply a `set_emotion()` value to requests |
 | `language` | `en_us` | Text-normalization grammar (`en_us`, `en_gb`, `fr_fr`, `de`, `es`, `it`, `pt_br`, `ja`, `cmn`, `ko`) |
 | `retry_attempts` | `3` | Attempts before giving up on silent audio |
@@ -625,10 +625,14 @@ only reaches the configured provider, so the composer toggle never used to lease
 this engine. With `warm_on_read_aloud` (default on) the plugin reads the same
 machine-level switch (`hermes.desktop.autoSpeakReplies`; when the key has never
 been stored it falls back to `voice.auto_tts`, which is what the desktop shows)
-and drives `warm()`/`release()` itself: selected warms and holds, deselected
-releases into the ordinary `unload_after_seconds` window. Because every host runs
-that watch, a small exclusive `_spawn.lock` in the cache directory elects one
-spawner when several hosts notice the switch at once.
+and drives its own read-aloud lease: selected warms and holds it; deselected
+drops that source and unloads the engine immediately (the idle window is
+cancelled, not waited out). The lease is tracked as a separate source alongside
+the host's own lease hooks, so a host release never drops the read-aloud hold
+and switching the toggle off never kills a running host conversation, a peer
+host's lease, or a host's lagging keep-warm copy of this same toggle. Because
+every host runs that watch, a small exclusive `_spawn.lock` in the cache
+directory elects one spawner when several hosts notice the switch at once.
 
 Two rules keep it that way, both learned from real faults:
 

@@ -481,6 +481,14 @@ sup.release()
 check("release() arms an idle timer with no lease", sup._idle_timer is not None)
 sup._cancel_timer_locked()
 
+sup._held = False
+sup._lease_sources.add("read-aloud")
+sup.release()
+check("host release does not drop a read-aloud hold",
+      sup._held and sup._idle_timer is None,
+      f"held={sup._held} timer={sup._idle_timer is not None}")
+sup._held = False
+
 print("\n== dead owner must not block unloading ==")
 rec = json.loads(sup._owner_file().read_text(encoding="utf-8"))
 rec["owner_pid"] = 999999

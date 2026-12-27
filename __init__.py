@@ -95,7 +95,8 @@ _DEFAULT_RETRY_ATTEMPTS = 3
 # lease: the host's /api/audio/tts-lease warms only the CONFIGURED tts.provider, so
 # when another provider (gemini, ...) serves read-aloud this local engine never got
 # the lease and stayed cold for the first reply after the toggle. The plugin mirrors
-# the switch itself: selected -> warm() (a lease of our own), deselected -> release().
+# the switch itself: selected -> warm_read_aloud(), deselected -> release_read_aloud()
+# which unloads immediately unless another lease source or a peer host holds it.
 _READ_ALOUD_PREF_KEY = "hermes.desktop.autoSpeakReplies"
 _READ_ALOUD_POLL_SECONDS = 2.0
 
@@ -1013,6 +1014,11 @@ class EngineSupervisor:
         self.last_error = ""
         self.last_use = 0.0
         self.loaded_at = 0.0
+        # Named lease sources: "host" (the host's TTS lease hooks) and
+        # "read-aloud" (our own hold for the composer's Read replies aloud
+        # switch). `_held` is derived from this set so one source releasing
+        # cannot drop another source's lease.
+        self._lease_sources: set[str] = set()
         self._held = False
         self._publisher = None
         self._voices: list[dict] = []
@@ -1311,16 +1317,37 @@ class EngineSupervisor:
                 self.loaded_at = time.time()
 
     # -- leases -----------------------------------------------------------
-    def warm(self) -> None:
-        """A surface took a lease: cancel the pending stop and bring the server up.
+    @property
+    def _held(self) -> bool:
+        """True while any lease source holds the engine."""
+        return bool(self._lease_sources)
 
-        Called synchronously from the Read-aloud toggle. Startup is ~2 s because
-        the backbone loads before the listener binds, so when this returns the
-        model genuinely is ready — the first sentence does not pay for the load.
+    @_held.setter
+    def _held(self, value: bool) -> None:
+        # Legacy direct writes (tests, diagnostics) mean "no lease" / "host lease".
+        if value:
+            self._lease_sources.add("host")
+        else:
+            self._lease_sources.clear()
+
+    def warm(self) -> None:
+        """Host lease hook: a surface took a lease; cancel the pending stop and warm."""
+        self._warm_source("host")
+
+    def warm_read_aloud(self) -> None:
+        """The composer's Read replies aloud switch went on: hold a lease of our own."""
+        self._warm_source("read-aloud")
+
+    def _warm_source(self, source: str) -> None:
+        """Add *source* to the lease set and bring the server up.
+
+        Startup is ~2 s because the backbone loads before the listener binds, so
+        when this returns the model genuinely is ready — the first sentence does
+        not pay for the load.
         """
         with self._lock:
             self._cancel_timer_locked()
-            self._held = True
+            self._lease_sources.add(source)
             if self.state in ("idle", "unloaded", "error"):
                 self.state = "starting"
         self._notify()
@@ -1340,12 +1367,14 @@ class EngineSupervisor:
         self._notify()
 
     def release(self) -> None:
-        """The last lease went away: arm the idle stop.
+        """The host's last lease went away: arm the idle stop.
 
-        Also arms when there was never a lease to release. An engine can come up
+        Drops only the "host" source, so a read-aloud hold (or any other source)
+        keeps the engine and prevents an idle timer from being armed. Also arms
+        when there was never a host lease to release. An engine can come up
         without one — a synthesis path that found the server down restarts it, and
         the host may then never take a lease (a one-shot read-aloud, a tool call) —
-        so `release()` with `_held` False is the only notification this supervisor
+        so `release()` with no lease is the only notification this supervisor
         gets that nothing is using the engine. Returning early there (which this
         used to do) left such an engine resident with no timer at all: it loaded,
         and never unloaded. Confirmed by test: `_held=False` after `release()` left
@@ -1353,8 +1382,11 @@ class EngineSupervisor:
         """
         stop_now = False
         with self._lock:
-            was_held = self._held
-            self._held = False
+            was_held = "host" in self._lease_sources
+            self._lease_sources.discard("host")
+            if self._lease_sources:
+                # Another source still holds the engine; no idle window yet.
+                return
             window = self._live("unload_after_seconds", self.unload_after)
             if not was_held:
                 # No lease to drop — but if something IS running with no holder,
@@ -1375,6 +1407,57 @@ class EngineSupervisor:
             self.stop_process()
         else:
             self._notify()
+
+    def release_read_aloud(self) -> bool:
+        """The composer's Read replies aloud switch went off: unload right now.
+
+        The toggle is an explicit on/off request, not a timed lease whose end
+        should leave the engine warm for the idle window. Guards keep that safe:
+
+        * another source in this lease set (e.g. a host conversation lease) keeps
+          the engine;
+        * the host's own copy of this toggle can still sit in its keep-warm
+          window ("host" source with no other live lease); that is the same
+          toggle, so it does not keep the engine;
+        * a peer host reporting ``tts_leased`` keeps the engine (stop_process
+          re-checks peers on the owned process too).
+
+        Returns True when the engine was actually stopped.
+        """
+        with self._lock:
+            was_held = "read-aloud" in self._lease_sources
+            self._lease_sources.discard("read-aloud")
+            if not was_held:
+                return False
+            if self._lease_sources:
+                if self._lease_sources - {"host"}:
+                    # Another source besides the host holds it; stay warm.
+                    return False
+                other_host_lease = self._host_has_other_lease()
+                if other_host_lease is not False:
+                    # True: another host lease is active. None: cannot tell —
+                    # keep it warm (the ordinary idle timer will still apply).
+                    return False
+                # Only the host's lagging copy of this same toggle remains.
+                self._lease_sources.discard("host")
+            self._cancel_timer_locked()
+        return self.stop_process()
+
+    @staticmethod
+    def _host_has_other_lease() -> Optional[bool]:
+        """Whether the host currently holds any TTS lease besides read-aloud.
+
+        In-process view (`tts_lease_holders` lives in the host process that
+        signals us). True = some other lease; False = none (so a "host" source
+        is just the read-aloud lease lingering in the host's keep-warm window);
+        None = unavailable, caller must stay conservative.
+        """
+        try:
+            from speech.synthesis.lifecycle import tts_lease_holders
+            holders = tts_lease_holders() or []
+        except Exception:  # noqa: BLE001 - not in a host process; be conservative
+            return None
+        return any(str(name) != "desktop:read-aloud" for name in holders)
 
     def _cancel_timer_locked(self) -> None:
         if self._idle_timer is not None:
@@ -1880,6 +1963,13 @@ class EngineSupervisor:
                     "(would kill speech mid-utterance)")
                 self._cancel_timer_locked()
                 return False
+            if honour_lease and self._proc is not None and self._proc.poll() is None:
+                if self._peer_holds_engine(self._proc.pid):
+                    logger.info(
+                        "zonos3-tts: not stopping engine pid %d — a peer is using it",
+                        self._proc.pid)
+                    self._cancel_timer_locked()
+                    return False
             proc, self._proc = self._proc, None
             self._cancel_timer_locked()
             # Mark the transition explicitly. Terminating, waiting on the child
@@ -2233,12 +2323,25 @@ class Zonos3TTS(TTSProvider):
     def warm(self) -> None:
         self._sup.warm()
 
+    def warm_read_aloud(self) -> None:
+        """The composer's Read replies aloud switch went on (plugin-side lease)."""
+        self._sup.warm_read_aloud()
+
     def release(self) -> None:
         self._sup.release()
         # A new reply starts a new level reference; carrying the old one across
         # turns would match this reply to a louder/quieter previous one. Done
         # under the lock so a stream still draining the previous reply cannot
         # write into the fresh window.
+        self._reset_stream_levels()
+
+    def release_read_aloud(self) -> bool:
+        """The composer's Read replies aloud switch went off: unload now if unheld."""
+        stopped = self._sup.release_read_aloud()
+        self._reset_stream_levels()
+        return stopped
+
+    def _reset_stream_levels(self) -> None:
         with self._stream_lock:
             self._stream_ref_db = None
             self._stream_levels = []
@@ -3414,8 +3517,9 @@ def register(ctx) -> None:  # noqa: ANN001 - host-provided plugin context
         The host's /api/audio/tts-lease only reaches the configured tts.provider,
         so with any other provider serving speech this plugin gets no lease from
         the toggle and used to stay cold until the first synthesis. Following the
-        switch here turns it into the plugin's own lease: on -> warm(), off ->
-        release() (which arms the normal idle window, never an instant stop).
+        switch here turns it into the plugin's own lease: on -> warm_read_aloud()
+        (a lease of its own), off -> release_read_aloud() which unloads right away
+        unless another lease source or a peer host is using the engine.
         """
         selected: Optional[bool] = None
         while True:
@@ -3425,10 +3529,10 @@ def register(ctx) -> None:  # noqa: ANN001 - host-provided plugin context
                 try:
                     if now_on:
                         logger.info("zonos3-tts: Read replies aloud on — warming engine")
-                        provider.warm()
+                        provider.warm_read_aloud()
                     else:
-                        logger.info("zonos3-tts: Read replies aloud off — releasing engine")
-                        provider.release()
+                        logger.info("zonos3-tts: Read replies aloud off — unloading engine")
+                        provider.release_read_aloud()
                     publisher.publish(sup)
                 except Exception:  # noqa: BLE001 - a watch must never hurt the host
                     logger.warning("zonos3-tts: read-aloud lease update failed",
