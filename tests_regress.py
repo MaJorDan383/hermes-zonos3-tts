@@ -389,6 +389,35 @@ check("no mood coords in presets",
 check("expressive off by default", m._DEFAULT_EXPRESSIVE == 0.0)
 check("neutral sends no controls", m.emotion_controls("neutral", 1.0) == {})
 
+print("\n== Read replies aloud switch feeds a warm lease ==")
+# The composer toggle is a machine-level preference, and the host's tts-lease
+# only warms the CONFIGURED tts.provider, so the plugin mirrors the switch itself.
+_ra_old = (m._read_aloud_pref_path, m._voice_auto_tts_default)
+_ra_tmp = api._state_path().parent / f"_zreg_prefs_{os.getpid()}.json"
+try:
+    def _scribe(values):
+        _ra_tmp.write_text(json.dumps({"version": 1, "revision": 1, "values": values}),
+                           encoding="utf-8")
+
+    m._read_aloud_pref_path = lambda: _ra_tmp
+    _scribe({"hermes.desktop.autoSpeakReplies": "true"})
+    check("pref true reads as selected", m._read_aloud_selected() is True)
+    _scribe({"hermes.desktop.autoSpeakReplies": "false"})
+    check("pref false reads as not selected", m._read_aloud_selected() is False)
+    _scribe({"hermes.desktop.autoSpeakReplies": "TRUE"})
+    check("pref value is case-insensitive", m._read_aloud_selected() is True)
+    _scribe({})
+    for _fallback in (True, False):
+        m._voice_auto_tts_default = lambda fb=_fallback: fb
+        check(f"missing key falls back to voice.auto_tts={_fallback}",
+              m._read_aloud_selected() is _fallback)
+    _ra_tmp.write_text("not json", encoding="utf-8")
+    m._voice_auto_tts_default = lambda: True
+    check("corrupt store also falls back", m._read_aloud_selected() is True)
+finally:
+    m._read_aloud_pref_path, m._voice_auto_tts_default = _ra_old
+    _ra_tmp.unlink(missing_ok=True)
+
 print("\n== engine pid reporting ==")
 engine_pid = sup._engine_pid()
 check("engine pid is the SERVER's, not this host's",

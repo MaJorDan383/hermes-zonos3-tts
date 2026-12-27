@@ -90,6 +90,15 @@ _DEFAULT_START_TIMEOUT = 120.0
 _DEFAULT_REQUEST_TIMEOUT = 300.0
 _DEFAULT_RETRY_ATTEMPTS = 3
 
+# The desktop composer's "Read replies aloud" switch. It is a machine-level UI
+# preference (a "true"/"false" string, shared across profiles), NOT a per-provider
+# lease: the host's /api/audio/tts-lease warms only the CONFIGURED tts.provider, so
+# when another provider (gemini, ...) serves read-aloud this local engine never got
+# the lease and stayed cold for the first reply after the toggle. The plugin mirrors
+# the switch itself: selected -> warm() (a lease of our own), deselected -> release().
+_READ_ALOUD_PREF_KEY = "hermes.desktop.autoSpeakReplies"
+_READ_ALOUD_POLL_SECONDS = 2.0
+
 # How long a "may I collect this adopted engine?" verdict is trusted. It runs on
 # the 1s heartbeat and asks the OS for the engine's parent, so it is cached; the
 # window is short enough that a peer dying or starting up is still noticed.
@@ -1226,12 +1235,67 @@ class EngineSupervisor:
             return
 
         assert should_start
+        # One engine per home, but several hosts run this plugin (gateway, relay,
+        # dashboard) and every one of them now watches the Read-aloud switch, so
+        # they can all decide to warm at the same instant. `_starting` only
+        # serialises threads inside one process; an exclusive lock file elects a
+        # single spawner and the losers wait for its port instead of racing for
+        # the port and orphaning a server.
+        lock_path = self._request_dir() / "_spawn.lock"
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        have_lock = False
+        wait_until = time.time() + self.start_timeout + 5.0
+        while not have_lock:
+            try:
+                fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                try:
+                    os.write(fd, str(os.getpid()).encode("ascii"))
+                finally:
+                    os.close(fd)
+                have_lock = True
+            except FileExistsError:
+                if self.is_up():
+                    # A peer finished the load while we waited: adopt it.
+                    with self._lock:
+                        self._starting = False
+                        if self.state in ("starting", "idle", "unloaded", "error"):
+                            self.state = "warm"
+                            self.loaded_at = self.loaded_at or time.time()
+                    return
+                try:
+                    stale = time.time() - lock_path.stat().st_mtime > self.start_timeout + 10.0
+                except OSError:
+                    continue
+                if stale:
+                    # The holder died mid-load; break its lock and try again.
+                    try:
+                        lock_path.unlink()
+                    except OSError:
+                        pass
+                    continue
+                if time.time() > wait_until:
+                    raise RuntimeError(
+                        f"zonos3-tts: timed out waiting for another host to start "
+                        f"the server on port {self.port}")
+                time.sleep(0.2)
         try:
+            if self.is_up():
+                with self._lock:
+                    self._starting = False
+                    if self.state in ("starting", "idle", "unloaded", "error"):
+                        self.state = "warm"
+                        self.loaded_at = self.loaded_at or time.time()
+                return
             self._spawn()          # slow: process create + log; no lock held
             if not self._wait_up(time.time() + self.start_timeout):
                 raise RuntimeError(
                     f"zonos3-tts: server not healthy on port {self.port}: {self._log_tail()}")
         finally:
+            if have_lock:
+                try:
+                    lock_path.unlink()
+                except OSError:
+                    pass
             with self._lock:
                 self._starting = False
 
@@ -2993,6 +3057,65 @@ def _optional_bool_setting(ctx, key: str) -> Optional[bool]:
     return str(raw).strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _read_aloud_pref_path() -> Path:
+    """Path of the machine-level UI-preferences store holding the Read-aloud switch.
+
+    Uses the host's own resolver when importable, so a profile home maps to its
+    root exactly the way the desktop writes it; the fallback repeats that rule.
+    """
+    try:
+        from hermes_cli.ui_preferences import store_path
+        return store_path()
+    except Exception:  # noqa: BLE001 - older hosts: resolve the same root by hand
+        home = Path(os.path.abspath(os.environ.get("HERMES_HOME")
+                                    or (Path.home() / ".hermes")))
+        root = home.parent.parent if home.parent.name.lower() == "profiles" else home
+        return root / "ui-preferences.json"
+
+
+def _voice_auto_tts_default() -> bool:
+    """The fallback the desktop shows before the preference exists: ``voice.auto_tts``."""
+    cfg: Any = None
+    try:
+        from hermes_cli.config import load_config_readonly
+        cfg = load_config_readonly() or {}
+    except Exception:  # noqa: BLE001 - import/read failure falls through to YAML
+        try:
+            import yaml
+            home = Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes"))
+            with open(home / "config.yaml", encoding="utf-8") as fh:
+                cfg = yaml.safe_load(fh) or {}
+        except Exception:  # noqa: BLE001 - an unreadable config means "off"
+            return False
+    voice = cfg.get("voice") if isinstance(cfg, dict) else None
+    value = voice.get("auto_tts", False) if isinstance(voice, dict) else False
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _read_aloud_selected() -> bool:
+    """Whether the composer's **Read replies aloud** switch is on right now.
+
+    The live switch is the desktop preference ``hermes.desktop.autoSpeakReplies``
+    (a "true"/"false" string) in the machine-level UI-preferences store. A key
+    never stored falls back to ``voice.auto_tts``, which is the value the desktop
+    itself seeds the switch from when the preference is absent.
+    """
+    values: Any = None
+    try:
+        doc = json.loads(_read_aloud_pref_path().read_text(encoding="utf-8-sig"))
+        values = doc.get("values") if isinstance(doc, dict) else None
+    except Exception:  # noqa: BLE001 - absent/corrupt store = preference not set
+        values = None
+    if isinstance(values, dict) and _READ_ALOUD_PREF_KEY in values:
+        raw = values[_READ_ALOUD_PREF_KEY]
+        if isinstance(raw, bool):
+            return raw
+        return str(raw).strip().lower() in {"1", "true", "yes", "on"}
+    return _voice_auto_tts_default()
+
+
 def _live_setting_fn(ctx):
     """Re-read settings with a short cache.
 
@@ -3284,6 +3407,38 @@ def register(ctx) -> None:  # noqa: ANN001 - host-provided plugin context
                 publisher.publish(sup)
 
     threading.Thread(target=_heartbeat, name="zonos3-state-heartbeat", daemon=True).start()
+
+    def _read_aloud_watch() -> None:
+        """Hold the engine warm while the composer's Read replies aloud switch is on.
+
+        The host's /api/audio/tts-lease only reaches the configured tts.provider,
+        so with any other provider serving speech this plugin gets no lease from
+        the toggle and used to stay cold until the first synthesis. Following the
+        switch here turns it into the plugin's own lease: on -> warm(), off ->
+        release() (which arms the normal idle window, never an instant stop).
+        """
+        selected: Optional[bool] = None
+        while True:
+            now_on = _read_aloud_selected()
+            if now_on != selected:
+                selected = now_on
+                try:
+                    if now_on:
+                        logger.info("zonos3-tts: Read replies aloud on — warming engine")
+                        provider.warm()
+                    else:
+                        logger.info("zonos3-tts: Read replies aloud off — releasing engine")
+                        provider.release()
+                    publisher.publish(sup)
+                except Exception:  # noqa: BLE001 - a watch must never hurt the host
+                    logger.warning("zonos3-tts: read-aloud lease update failed",
+                                   exc_info=True)
+            if stop.wait(_READ_ALOUD_POLL_SECONDS):
+                return
+
+    if _bool_setting(ctx, "warm_on_read_aloud", True):
+        threading.Thread(target=_read_aloud_watch, name="zonos3-read-aloud-watch",
+                         daemon=True).start()
 
     def _shutdown() -> None:
         stop.set()
