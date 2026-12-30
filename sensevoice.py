@@ -111,7 +111,13 @@ class BackendInfo:
         return self.device == _PROVIDER_CUDA
 
     def describe(self) -> str:
-        """One-line, truthful description for logs and status."""
+        """One-line, truthful description for logs and status.
+
+        ``device`` is only authoritative once a session has been built (the
+        backend calls :meth:`_build_session` for that). A backend whose device
+        is CPU but whose ``active`` list contains CUDA and which was never built
+        is reporting *pending*, not a fallback -- so it must not say "fell back".
+        """
         if self.requested == "auto":
             # Nothing was asked for; CPU is the default and not a "fallback".
             return f"{self.backend} on {self.device.lower()}"
@@ -120,6 +126,10 @@ class BackendInfo:
         wanted = _PROVIDER_CUDA if self.requested == "gpu" else _PROVIDER_CPU
         if self.device == wanted:
             return f"{self.backend} on {self.device.lower()}"
+        # A GPU request that is still pending its session build is not a
+        # fallback yet: _build_session upgrades it once CUDA is proven.
+        if self.requested == "gpu" and _PROVIDER_CUDA in (self.active or []):
+            return f"{self.backend} on {self.device.lower()} (GPU pending session build)"
         why = f" (requested {self.requested})"
         if self.note:
             why += f": {self.note}"
@@ -620,7 +630,16 @@ def _resolve_providers(ort, requested: str, *, threads: int = DEFAULT_THREADS) -
 
     if requested == "gpu":
         # CUDA first, CPU as the safety net for any node CUDA does not cover.
-        return BackendInfo(requested=requested, device=_PROVIDER_CUDA,
+        # onnxruntime-gpu>=1.21 ships preload_dlls(), which loads the CUDA/cuDNN/
+        # MSVC DLLs from the nvidia pip packages; without it a GPU build can list
+        # CUDAExecutionProvider and still fail the session with a missing
+        # cublasLt64_12.dll. Documented on the CUDA EP page, so call it first.
+        # NOTE: device stays CPU here and is upgraded to GPU only after
+        # _build_session proves CUDA actually executes a kernel -- a GPU build
+        # that lists CUDAExecutionProvider but is missing cuDNN must not report
+        # GPU, or the status would lie.
+        _preload_dlls()
+        return BackendInfo(requested=requested, device=_PROVIDER_CPU,
                            backend="onnx",
                            active=[_PROVIDER_CUDA, _PROVIDER_CPU])
 
@@ -628,20 +647,158 @@ def _resolve_providers(ort, requested: str, *, threads: int = DEFAULT_THREADS) -
     return BackendInfo(requested=requested, device=_PROVIDER_CPU, backend="onnx")
 
 
+def _preload_dlls() -> None:
+    """Load CUDA/cuDNN/MSVC DLLs via onnxruntime's documented helper.
+
+    ``onnxruntime-gpu`` >= 1.21 provides ``preload_dlls()``, which resolves the
+    CUDA, cuDNN and MSVC runtime DLLs from the ``nvidia_*`` pip packages (or from
+    a CUDA install) before a session is built. This is the supported fix for the
+    failure where a GPU build advertises ``CUDAExecutionProvider`` but session
+    construction dies with "cublasLt64_12.dll is missing".
+
+    It is best-effort: if the installed ORT is older or the DLLs are genuinely
+    absent, this returns quietly and the session build reports the real failure
+    through :meth:`BackendInfo`. Never raises, so it cannot break STT.
+    """
+    try:
+        import onnxruntime as ort
+    except Exception:  # noqa: BLE001
+        return
+    preload = getattr(ort, "preload_dlls", None)
+    if preload is None:
+        # ORT < 1.21 has no helper; the CUDA build must ship its DLLs where the
+        # loader finds them (or the user installs nvidia-* packages plus a
+        # matching ORT). Nothing more we can do portably.
+        logger.debug("sensevoice: onnxruntime %s has no preload_dlls(); "
+                     "relying on DLLs being loadable", getattr(ort, "__version__", "?"))
+        return
+    try:
+        preload()
+    except Exception as exc:  # noqa: BLE001 - degrade to CPU with the real reason
+        logger.warning("sensevoice: preload_dlls() failed (%s); GPU may be "
+                       "unavailable", exc)
+
+
 def _build_session(ort, model_path: Path, opts, info: BackendInfo):
-    """Create the session and record what it really ended up using."""
-    providers = info.active
+    """Create the session and record what it really ended up using.
+
+    ORT reports the providers it *registered*, which is not the same as the ones
+    that did the work: a GPU build with cuDNN missing still lists
+    ``CUDAExecutionProvider`` in ``get_providers()`` while executing individual
+    nodes on CPU. So when the user asked for GPU we confirm the CUDA provider
+    can actually run a real kernel by timing a tiny CUDA matmul; only then is
+    ``device`` reported as GPU. Otherwise the honest answer is CPU with a note,
+    because "CUDA active" here would be a lie that hides a broken install.
+    """
     session = ort.InferenceSession(str(model_path), sess_options=opts,
-                                  providers=providers)
+                                  providers=info.active)
     active = list(session.get_providers())
-    if _PROVIDER_CUDA in active:
+    info.active = active
+
+    if info.requested != "gpu":
+        # CPU or auto: no GPU claim to validate.
+        info.device = (_PROVIDER_CUDA if _PROVIDER_CUDA in active
+                       else _PROVIDER_CPU)
+        return session
+
+    # Requested GPU: verify CUDA is genuinely functional, not merely listed.
+    if _PROVIDER_CUDA not in active:
+        # The session silently dropped CUDA (typically missing cuDNN/cuBLAS
+        # DLLs) and fell back to CPU-only. Report that honestly.
+        info.device = _PROVIDER_CPU
+        info.note = ("CUDAExecutionProvider was requested but the session fell "
+                     "back to CPU-only (missing CUDA/cuDNN DLLs)")
+        return session
+
+    usable = _cuda_usable(ort, ["CUDAExecutionProvider"])
+    if usable is None:
+        # No `onnx` package to build a probe model; fall back to a functional
+        # check that the real model runs. Weaker than the matmul probe (a
+        # partial CPU fallback could still return plausible numbers) but needs
+        # no extra dependency and catches a totally broken CUDA setup.
+        usable = _model_runs(session, info)
+    if usable:
         info.device = _PROVIDER_CUDA
     else:
         info.device = _PROVIDER_CPU
-        if info.requested == "gpu":
-            info.note = "CUDAExecutionProvider was not selected at session build"
-    info.active = active
+        info.note = ("CUDAExecutionProvider is registered but not usable "
+                     "(missing CUDA/cuDNN DLLs, or the probe could not run); "
+                     "running on CPU")
     return session
+
+
+def _model_runs(session, info: BackendInfo) -> bool:
+    """Functional check: the real model must return a tensor without raising.
+
+    Weak evidence on its own -- a partial CPU fallback could still return
+    plausible numbers -- but it needs no extra dependency and catches the common
+    case of a wholly broken CUDA setup, where the session would fail outright.
+    """
+    try:
+        import numpy as np
+        # Shape the input to what the SenseVoice graph expects (batch, 80 mel,
+        # frames) without running the full frontend: just prove the session
+        # executes under the requested providers.
+        out = session.run(None, {
+            "x": np.zeros((1, 80, 8), dtype=np.float32),
+            "x_length": np.array([8], dtype=np.int32),
+            "language": np.array([0], dtype=np.int32),
+            "text_norm": np.array([1], dtype=np.int32),
+        })
+        return len(out) > 0 and out[0] is not None
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("sensevoice: GPU functional check failed: %s", exc)
+        return False
+
+
+def _cuda_usable(ort, providers: list[str]) -> bool:
+    """Probe whether CUDAExecutionProvider really executes kernels.
+
+    Do NOT trust ``get_providers()``: ORT lists CUDAExecutionProvider as active
+    even when cuDNN/cuBLAS are missing, falling back per-node to CPU, so a
+    session can "succeed" while actually running on CPU. This builds a tiny
+    MatMul ONNX model and runs it with CUDA **alone** (no CPU fallback); if CUDA
+    is unusable the session fails outright. A correct result means CUDA kernels
+    really ran.
+
+    Returns True/False, or None when the ``onnx`` package is unavailable to
+    build the probe (caller should fall back to a functional check).
+    """
+    import numpy as np
+    try:
+        try:
+            import onnx  # type: ignore
+        except Exception:  # noqa: BLE001
+            # Without the `onnx` package we cannot build a probe model cheaply.
+            return None
+        node = onnx.helper.make_node("MatMul", ["a", "b"], ["c"])
+        graph = onnx.helper.make_graph(
+            [node], "cuda-probe",
+            [onnx.helper.make_tensor_value_info("a", onnx.TensorProto.FLOAT, [16, 16]),
+             onnx.helper.make_tensor_value_info("b", onnx.TensorProto.FLOAT, [16, 16])],
+            [onnx.helper.make_tensor_value_info("c", onnx.TensorProto.FLOAT, [16, 16])])
+        model = onnx.helper.make_model(graph,
+                                      opset_imports=[onnx.helper.make_opsetid("", 17)])
+        # ORT 1.22 supports IR <= 10; newer `onnx` defaults to 14 and the
+        # session would be rejected before the provider ever matters.
+        model.ir_version = 8
+        _preload_dlls()
+        so = ort.SessionOptions()
+        so.log_severity_level = 4
+        # Well-conditioned inputs (structured, not high-dynamic-range random)
+        # so float32 rounding does not cause false negatives.
+        a = np.tile(np.arange(1, 17, dtype=np.float32), (16, 1))
+        b = np.eye(16, dtype=np.float32)
+        # CUDA ONLY: no CPU fallback, so a missing DLL fails instead of
+        # silently producing CPU results that look correct.
+        sess = ort.InferenceSession(model.SerializeToString(),
+                                   sess_options=so,
+                                   providers=["CUDAExecutionProvider"])
+        out = sess.run(None, {"a": a, "b": b})[0]
+        return bool(np.allclose(out, a @ b, rtol=1e-4, atol=1e-3))
+    except Exception as exc:  # noqa: BLE001 - probe failure == not usable
+        logger.debug("sensevoice: CUDA usability probe failed: %s", exc)
+        return False
 
 
 class SileroVAD:
@@ -931,8 +1088,10 @@ class _OnnxBackend:
         # from the ZONOS3 backbone and, measured, decodes slower anyway.
         opts.intra_op_num_threads = max(1, int(threads))
         self.info = _resolve_providers(ort, providers, threads=int(threads))
-        self._session = ort.InferenceSession(
-            str(model_path), sess_options=opts, providers=self.info.active)
+        # _build_session both creates the session and resolves the *real* device:
+        # a GPU build that lists CUDAExecutionProvider but lacks cuDNN must not
+        # report GPU, so the probe runs before the device is finalised.
+        self._session = _build_session(ort, model_path, opts, self.info)
         self.text_norm = TEXT_NORM_ON if use_itn else 1
         self._vocab = _load_vocab(tokens_path)
         self._cjk_ids = _cjk_token_ids(self._vocab)

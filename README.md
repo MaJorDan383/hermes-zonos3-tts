@@ -419,18 +419,27 @@ compatible with this frontend.
 recogniser (`auto`, `cpu`, or `gpu`); `auto` and `cpu` both mean CPU.
 
 It is *not* a "GPU if available" switch. The int8 export is latency-bound and
-GPU buys essentially nothing on the utterances this handles — measured on this
-machine (RTX 4090, 6-7 s clips, warm, 7 runs): best-of-7 was ~517 ms on CUDA
-versus ~573 ms on CPU, and the mean was slower on CUDA (~612 vs ~695 ms is
-mixed run-to-run, but the ceiling is ~1.0-1.1x). Meanwhile moving to CUDA costs a
-multi-second cuDNN/cuBLAS context build on every fresh process, and the Hermes
-`onnxruntime` build is CPU-only anyway — `onnxruntime-gpu` plus its CUDA DLLs is
-required for `gpu` to do anything.
+GPU buys essentially nothing on the utterances this handles. Re-measured on
+this machine (RTX 4090, 7.47 s clip, warm, 3 runs after warmup, medians):
+
+| config | median | rtf |
+|---|---|---|
+| `cpu` threads=2 | 558 ms | 13.4 |
+| `cpu` threads=4 | 780 ms | 9.6 |
+| `gpu` threads=2 | 1336 ms | 5.5 |
+| `gpu` threads=4 | 1489 ms | 5.0 |
+
+CUDA is **~2.4x slower** than CPU here, and extra threads make it worse on
+both — the graph is small enough that thread and provider overhead dominates.
+The earlier ~1.0-1.1x measurement was too optimistic; the 2.4x gap is what a
+repeated run shows. (`gpu` needs `onnxruntime-gpu` plus its CUDA DLLs, and
+`preload_dlls()` must find them — see the troubleshooting section.)
 
 So the default stays on CPU, and `gpu` is an explicit opt-in for people with a
-specific reason to use it. When the request cannot be honoured the plugin does
-not fail: it falls back to CPU and says so in `/status` and the log, so the
-reported device is always the one that is really running.
+specific reason to use it (e.g. batching many clips back to back, or a much
+longer clip). When the request cannot be honoured the plugin does not fail: it
+falls back to CPU and says so in `/status` and the log, so the reported device
+is always the one that is really running.
 
 `/status` reports the outcome as `device` (the ORT provider actually in use),
 `providers_requested` (the configured value) and `device_describe` (a one-line

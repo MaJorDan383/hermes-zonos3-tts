@@ -55,11 +55,15 @@ check("_OnnxBackend defaults to auto",
 check("SileroVAD accepts providers kwarg",
       'providers' in inspect.signature(sv.SileroVAD.__init__).parameters)
 
-# The backend must thread it into the session.
+# The backend must thread it into the session (which forwards it to the ORT
+# provider list and builds the real session).
 be_src = inspect.getsource(sv._OnnxBackend.__init__)
 check("_OnnxBackend passes providers to the session",
-      "self.info = _resolve_providers" in be_src
-      and "providers=self.info.active" in be_src)
+      "_resolve_providers" in be_src
+      and "_build_session(ort, model_path, opts, self.info)" in be_src)
+check("_OnnxBackend resolves providers into a real session",
+      "_build_session(ort, model_path, opts, self.info)" in be_src
+      and "providers=info.active" in inspect.getsource(sv._build_session))
 
 # status() must expose the real device.
 st = inspect.getsource(sv.SenseVoiceEmotion.status)
