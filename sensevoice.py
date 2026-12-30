@@ -771,6 +771,13 @@ def _cuda_usable(ort, providers: list[str]) -> bool:
         except Exception:  # noqa: BLE001
             # Without the `onnx` package we cannot build a probe model cheaply.
             return None
+        # ORT *silently drops* a provider that is not in this build (it only
+        # warns), so a session built with ["CUDAExecutionProvider"] on a
+        # CPU-only ORT runs on CPU and the probe would wrongly report True.
+        # Confirm CUDA is offered AND that it survived into the session.
+        available = list(ort.get_available_providers())
+        if "CUDAExecutionProvider" not in available:
+            return False
         node = onnx.helper.make_node("MatMul", ["a", "b"], ["c"])
         graph = onnx.helper.make_graph(
             [node], "cuda-probe",
@@ -794,6 +801,11 @@ def _cuda_usable(ort, providers: list[str]) -> bool:
         sess = ort.InferenceSession(model.SerializeToString(),
                                    sess_options=so,
                                    providers=["CUDAExecutionProvider"])
+        # Belt and braces: ORT may drop CUDA from the session even when it is
+        # "available" (e.g. a broken provider DLL), so require it in the live
+        # session's provider list before trusting the numeric result.
+        if "CUDAExecutionProvider" not in sess.get_providers():
+            return False
         out = sess.run(None, {"a": a, "b": b})[0]
         return bool(np.allclose(out, a @ b, rtol=1e-4, atol=1e-3))
     except Exception as exc:  # noqa: BLE001 - probe failure == not usable
