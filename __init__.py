@@ -31,6 +31,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -1878,7 +1879,7 @@ class EngineSupervisor:
                 "(this process only drops its own lease)", stem_owner)
             return False
         name = self.exe.name if getattr(self, "exe", None) else "zonos3-server.exe"
-        stem = Path(name).stem
+        binary_path = str(self.exe) if getattr(self, "exe", None) else name
         stopped = False
         try:
             if os.name == "nt":
@@ -1922,8 +1923,11 @@ class EngineSupervisor:
                     except Exception as exc:  # noqa: BLE001
                         logger.warning("zonos3-tts: could not stop orphan pid %d: %s", pid, exc)
             else:
-                # POSIX: match the server's own binary path, never a bare name.
-                out = subprocess.run(["pgrep", "-f", stem], capture_output=True,
+                # POSIX: anchor the escaped executable path at argv[0]. A bare
+                # basename can match unrelated shells, build tools, or another
+                # ZONOS3 installation and terminate the wrong process.
+                pattern = "^" + re.escape(binary_path) + "([[:space:]]|$)"
+                out = subprocess.run(["pgrep", "-f", pattern], capture_output=True,
                                      text=True, timeout=20).stdout or ""
                 for raw in out.split():
                     try:
@@ -1931,6 +1935,13 @@ class EngineSupervisor:
                     except ValueError:
                         continue
                     if pid == os.getpid():
+                        continue
+                    # Match the Windows path: a shared engine must survive while
+                    # any peer host is actively holding a lease.
+                    if self._peer_holds_engine(pid):
+                        logger.info(
+                            "zonos3-tts: not stopping engine pid %d — a peer is using it",
+                            pid)
                         continue
                     try:
                         os.kill(pid, 15)
