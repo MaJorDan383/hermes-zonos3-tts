@@ -104,6 +104,44 @@ check("auto reports CPU",
       be.device_info.device == 'CPUExecutionProvider',
       be.device_info.device)
 
+# 6. Bug 1 regression: when CUDA is listed but the GPU session build raises
+# (crashing DLL, error 126/13), the plugin must retry CPU and report it --
+# it must not propagate the exception and leave the backend unusable.
+print('\n6. GPU build raises -> graceful CPU retry, no exception')
+real_is = ort.InferenceSession
+real_avail = ort.get_available_providers
+state = {'n': 0}
+
+
+def flaky(model_path, sess_options=None, providers=None, **kw):
+    state['n'] += 1
+    if state['n'] == 1 and 'CUDAExecutionProvider' in str(providers):
+        raise RuntimeError('simulated provider DLL crash (error 126)')
+    return real_is(model_path, sess_options=sess_options,
+                  providers=providers, **kw)
+
+
+# Pretend CUDA is offered so the plugin actually attempts it, then fails it.
+ort.get_available_providers = lambda: ['CUDAExecutionProvider', 'CPUExecutionProvider']
+ort.InferenceSession = flaky
+try:
+    be = sv._OnnxBackend(M, T, threads=1, providers='gpu')
+    check("GPU build failure does not raise",
+          True, f"{state['n']} attempts")
+    check("falls back to CPU after GPU build crash",
+          be.device_info.device == 'CPUExecutionProvider',
+          be.device_info.device)
+    check("retries the session (GPU then CPU)", state['n'] == 2,
+          f"{state['n']} attempts")
+    check("records the crash reason",
+          'could not be built' in be.device_info.describe(),
+          be.device_info.describe()[:80])
+except Exception as exc:  # noqa: BLE001
+    check("GPU build failure does not raise", False, repr(exc))
+finally:
+    ort.InferenceSession = real_is
+    ort.get_available_providers = real_avail
+
 print('\n' + '=' * 60)
 failed = [n for n, ok in RESULTS if not ok]
 print(f"{len(RESULTS) - len(failed)}/{len(RESULTS)} checks passed")

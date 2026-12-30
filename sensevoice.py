@@ -623,10 +623,15 @@ def _resolve_providers(ort, requested: str, *, threads: int = DEFAULT_THREADS) -
         available = []
 
     if _PROVIDER_CUDA not in available:
+        # CUDA is not even offered by this ORT build. Honour `gpu` as an
+        # explicit request: do not silently pretend it worked, but still
+        # degrade to CPU so STT keeps running. Build with CPU explicitly so
+        # the session is CPU-only and the reason is recorded in `note`.
         return BackendInfo(
             requested=requested, device=_PROVIDER_CPU, backend="onnx",
+            active=[_PROVIDER_CPU],
             note="this onnxruntime build has no CUDAExecutionProvider "
-                 "(CPU-only build, or onnxruntime-gpu not installed)")
+                 "(CPU-only build, or onnxruntime-gpu not installed); using CPU")
 
     if requested == "gpu":
         # CUDA first, CPU as the safety net for any node CUDA does not cover.
@@ -689,9 +694,35 @@ def _build_session(ort, model_path: Path, opts, info: BackendInfo):
     can actually run a real kernel by timing a tiny CUDA matmul; only then is
     ``device`` reported as GPU. Otherwise the honest answer is CPU with a note,
     because "CUDA active" here would be a lie that hides a broken install.
+
+    If ORT raises outright (a crashing provider DLL, OOM, corrupt model) the
+    caller would otherwise get an unusable backend. We instead retry CPU-only
+    and record why, so STT keeps working with a truthful device.
     """
-    session = ort.InferenceSession(str(model_path), sess_options=opts,
-                                  providers=info.active)
+    try:
+        session = ort.InferenceSession(str(model_path), sess_options=opts,
+                                      providers=info.active)
+    except Exception as exc:  # noqa: BLE001 - degrade to CPU, never crash STT
+        # A GPU provider can raise at construction when its DLL half-loads
+        # (error 126/13) or is missing a dependency. Retry pure CPU.
+        if info.requested != "gpu" or _PROVIDER_CUDA not in (info.active or []):
+            logger.warning("sensevoice: session build failed (%s); propagating",
+                           exc)
+            raise
+        logger.warning("sensevoice: GPU session build failed (%s); "
+                       "retrying on CPU", exc)
+        info.active = [_PROVIDER_CPU]
+        info.note = (f"GPU session could not be built ({exc.__class__.__name__}: "
+                     f"{exc}); using CPU")
+        try:
+            session = ort.InferenceSession(str(model_path), sess_options=opts,
+                                          providers=[_PROVIDER_CPU])
+        except Exception as exc2:  # noqa: BLE001
+            logger.warning("sensevoice: CPU retry also failed (%s)", exc2)
+            raise
+        info.device = _PROVIDER_CPU
+        return session
+
     active = list(session.get_providers())
     info.active = active
 
