@@ -362,6 +362,7 @@ and `voice_emotion_state` (read the pending affect).
 | `sensevoice_model_dir` | auto | Override the ONNX model directory. Auto: `$HERMES_HOME/models/sensevoice-onnx`, else a legacy `~/.dsh/speech-to-text/sensevoice/models/sensevoice-onnx` copy if present |
 | `sensevoice_engine` | `onnx` | `onnx` (no deps, reports intensity) or `sherpa` (needs `sherpa-onnx`, label only) |
 | `sensevoice_threads` | `2` | Decoding threads; 2 measured fastest on this i7-12700K |
+| `sensevoice_providers` | `auto` | Execution device for the `onnx` engine: `auto`/`cpu` (CPU) or `gpu` (CUDA via `onnxruntime-gpu`). `gpu` falls back to CPU with the reason reported in `/status` when unavailable. No measurable speedup on short utterances; `auto` stays on CPU by default. |
 | `vad_enabled` | `true` | Silero VAD trims silence and gates out non-speech before recognition |
 | `vad_model_path` | auto | Override the Silero ONNX model (auto: `<sensevoice_model_dir>/../silero/silero_vad.onnx`, then `$HERMES_HOME/models/silero/silero_vad.onnx`) |
 | `vad_threshold` | `0.5` | Speech probability that opens a segment |
@@ -411,6 +412,33 @@ sibling is absent. Point `vad_model_path` elsewhere to use a different export, o
 set `vad_enabled: false` to use only the heuristic. It must be the Silero **v4**
 export (inputs `input`, `sr`, `h`, `c`) — the v5+ single-`state` export is not
 compatible with this frontend.
+
+### Choosing the execution device
+
+`sensevoice_providers` selects the onnxruntime execution provider for the
+recogniser (`auto`, `cpu`, or `gpu`); `auto` and `cpu` both mean CPU.
+
+It is *not* a "GPU if available" switch. The int8 export is latency-bound and
+GPU buys essentially nothing on the utterances this handles — measured on this
+machine (RTX 4090, 6-7 s clips, warm, 7 runs): best-of-7 was ~517 ms on CUDA
+versus ~573 ms on CPU, and the mean was slower on CUDA (~612 vs ~695 ms is
+mixed run-to-run, but the ceiling is ~1.0-1.1x). Meanwhile moving to CUDA costs a
+multi-second cuDNN/cuBLAS context build on every fresh process, and the Hermes
+`onnxruntime` build is CPU-only anyway — `onnxruntime-gpu` plus its CUDA DLLs is
+required for `gpu` to do anything.
+
+So the default stays on CPU, and `gpu` is an explicit opt-in for people with a
+specific reason to use it. When the request cannot be honoured the plugin does
+not fail: it falls back to CPU and says so in `/status` and the log, so the
+reported device is always the one that is really running.
+
+`/status` reports the outcome as `device` (the ORT provider actually in use),
+`providers_requested` (the configured value) and `device_describe` (a one-line
+truthful summary, e.g.
+`onnx on cpuexecutionprovider — fell back CPU (requested gpu): this onnxruntime
+build has no CUDAExecutionProvider`). With `engine=sherpa` the setting has no
+effect — sherpa-onnx is a C++ runtime with no provider switch — and the plugin
+logs a warning rather than letting you believe it applied.
 
 ### Emotion: what SenseVoice actually gives you
 

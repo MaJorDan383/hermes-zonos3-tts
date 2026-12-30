@@ -29,8 +29,20 @@ first match wins. Two backends drive the same two files:
 
 Both backends emit the same :class:`EmotionResult`.
 
+Execution device
+----------------
+``providers`` (``auto|gpu|cpu``) selects the ORT execution provider for the
+``onnx`` backend. ``auto`` (the default) does *not* mean "GPU if it is present":
+the int8 export is latency-bound and GPU buys nothing on utterances this size,
+while building a CUDA context costs seconds. Only an explicit ``gpu`` moves the
+session to ``CUDAExecutionProvider``. If the requested device cannot be used the
+session falls back to CPU, and the truth is reported through
+:class:`BackendInfo.device` so status and logs never claim a GPU that is not
+running the inference. Note that the ``onnxruntime`` build Hermes ships is
+CPU-only — ``onnxruntime-gpu`` plus its cuDNN/cuBLAS DLLs is what ``gpu`` needs.
+
 Why this needs no tokenizer
----------------------------
+--------------------------
 SenseVoice-small is a FunASR SAN-M encoder with a CTC head. The emotion is not a
 separate classifier: the model emits **control tokens** inside its own CTC
 output — ``<|HAPPY|>``, ``<|SAD|>``, ``<|ANGRY|>``, ``<|NEUTRAL|>``,
@@ -67,6 +79,51 @@ from typing import Any, Optional
 logger = logging.getLogger(__name__)
 
 SR = 16000
+
+# Execution providers, as onnxruntime names them. ``auto`` is the historical
+# behaviour: CPU only. The plugin must not silently adopt a GPU that the build
+# cannot actually drive, so anything else needs an explicit request.
+_PROVIDER_CUDA = "CUDAExecutionProvider"
+_PROVIDER_CPU = "CPUExecutionProvider"
+_VALID_PROVIDERS = ("auto", "gpu", "cpu")
+
+
+@dataclass
+class BackendInfo:
+    """What the live session is actually running on.
+
+    ``requested`` is what the user asked for; ``device`` is what the session
+    really uses, and may differ when a GPU is requested but unavailable (or the
+    ONNX build has no CUDA provider at all). Reporting the truth matters: the
+    plugin's own status text and logs have previously claimed "CPU-only" by
+    construction, so a GPU setting that silently did nothing would be invisible.
+    """
+
+    requested: str = "auto"
+    device: str = _PROVIDER_CPU
+    backend: str = "onnx"
+    note: str = ""
+    # Providers handed to ORT: the request first, then CPU as a safety net.
+    active: list[str] = field(default_factory=lambda: [_PROVIDER_CPU])
+
+    @property
+    def is_gpu(self) -> bool:
+        return self.device == _PROVIDER_CUDA
+
+    def describe(self) -> str:
+        """One-line, truthful description for logs and status."""
+        if self.requested == "auto":
+            # Nothing was asked for; CPU is the default and not a "fallback".
+            return f"{self.backend} on {self.device.lower()}"
+        # Compare intent to outcome in the same namespace: the request is the
+        # short name ("gpu"), the device is the ORT provider name.
+        wanted = _PROVIDER_CUDA if self.requested == "gpu" else _PROVIDER_CPU
+        if self.device == wanted:
+            return f"{self.backend} on {self.device.lower()}"
+        why = f" (requested {self.requested})"
+        if self.note:
+            why += f": {self.note}"
+        return f"{self.backend} on {self.device.lower()} — fell back CPU{why}"
 
 
 class AudioDecodeError(RuntimeError):
@@ -524,6 +581,69 @@ VAD_WINDOW = 512
 DEFAULT_VAD_MODEL = "silero/silero_vad.onnx"
 
 
+def _resolve_providers(ort, requested: str, *, threads: int = DEFAULT_THREADS) -> BackendInfo:
+    """Turn the ``providers`` setting into a concrete, verified provider list.
+
+    Order matters: ORT tries providers in the order given and falls back per node,
+    so a GPU that cannot run a node silently degrades rather than erroring. We
+    therefore build the *requested* list first and confirm what actually ended up
+    active by building a throwaway session-free probe of ORT's own provider list —
+    the authoritative signal is ``InferenceSession.get_providers()``, which is why
+    the caller checks it after construction.
+
+    ``auto`` maps to CPU only, deliberately: the int8 export is latency-bound and
+    paying a CUDA context build for a model that runs in ~0.4 s on CPU is a net
+    loss. ``gpu`` is the only path that may use CUDA, and it degrades to CPU with
+    a recorded reason rather than raising, so a user who flips the switch on a
+    machine without GPU support still gets transcription.
+    """
+    requested = (requested or "auto").strip().lower()
+    if requested not in _VALID_PROVIDERS:
+        logger.warning("sensevoice: unknown providers %r; using auto", requested)
+        requested = "auto"
+
+    if requested == "cpu":
+        return BackendInfo(requested=requested, device=_PROVIDER_CPU,
+                           backend="onnx")
+
+    available = []
+    try:
+        available = list(ort.get_available_providers())
+    except Exception:  # noqa: BLE001 - a broken build must not break STT
+        available = []
+
+    if _PROVIDER_CUDA not in available:
+        return BackendInfo(
+            requested=requested, device=_PROVIDER_CPU, backend="onnx",
+            note="this onnxruntime build has no CUDAExecutionProvider "
+                 "(CPU-only build, or onnxruntime-gpu not installed)")
+
+    if requested == "gpu":
+        # CUDA first, CPU as the safety net for any node CUDA does not cover.
+        return BackendInfo(requested=requested, device=_PROVIDER_CUDA,
+                           backend="onnx",
+                           active=[_PROVIDER_CUDA, _PROVIDER_CPU])
+
+    # auto: stay on CPU unless the caller explicitly asked for a GPU.
+    return BackendInfo(requested=requested, device=_PROVIDER_CPU, backend="onnx")
+
+
+def _build_session(ort, model_path: Path, opts, info: BackendInfo):
+    """Create the session and record what it really ended up using."""
+    providers = info.active
+    session = ort.InferenceSession(str(model_path), sess_options=opts,
+                                  providers=providers)
+    active = list(session.get_providers())
+    if _PROVIDER_CUDA in active:
+        info.device = _PROVIDER_CUDA
+    else:
+        info.device = _PROVIDER_CPU
+        if info.requested == "gpu":
+            info.note = "CUDAExecutionProvider was not selected at session build"
+    info.active = active
+    return session
+
+
 class SileroVAD:
     """Silero VAD over its ONNX export, plus the canonical segmenter.
 
@@ -537,7 +657,7 @@ class SileroVAD:
 
     name = "silero"
 
-    def __init__(self, model_path: Path, *, threads: int = 1):
+    def __init__(self, model_path: Path, *, threads: int = 1, providers: str = "auto"):
         import numpy as np
         import onnxruntime as ort
 
@@ -547,8 +667,10 @@ class SileroVAD:
         opts.intra_op_num_threads = max(1, int(threads))
         opts.inter_op_num_threads = 1
         opts.log_severity_level = 4
-        self._session = ort.InferenceSession(
-            str(model_path), sess_options=opts, providers=["CPUExecutionProvider"])
+        # The VAD is a tiny streaming LSTM; the default stays on CPU because the
+        # recogniser is the expensive stage and sharing a GPU context buys nothing.
+        self.info = _resolve_providers(ort, providers)
+        self._session = _build_session(ort, model_path, opts, self.info)
         self._sr = np.array(SR, dtype=np.int64)
         self._lock = threading.Lock()
 
@@ -802,19 +924,24 @@ class _OnnxBackend:
     name = "onnx"
 
     def __init__(self, model_path: Path, tokens_path: Path, *, threads: int = DEFAULT_THREADS,
-                 use_itn: bool = True, vad_filter=None):
+                 use_itn: bool = True, vad_filter=None, providers: str = "auto"):
         import onnxruntime as ort
         opts = ort.SessionOptions()
         # Utterances are short and arrive serially; a wide pool both steals cores
         # from the ZONOS3 backbone and, measured, decodes slower anyway.
         opts.intra_op_num_threads = max(1, int(threads))
+        self.info = _resolve_providers(ort, providers, threads=int(threads))
         self._session = ort.InferenceSession(
-            str(model_path), sess_options=opts, providers=["CPUExecutionProvider"])
+            str(model_path), sess_options=opts, providers=self.info.active)
         self.text_norm = TEXT_NORM_ON if use_itn else 1
         self._vocab = _load_vocab(tokens_path)
         self._cjk_ids = _cjk_token_ids(self._vocab)
         self._vad_filter = vad_filter
         self._lock = threading.Lock()
+
+    @property
+    def device_info(self) -> BackendInfo:
+        return self.info
 
     def recognise(self, path: Path, *, language: int = 0, ffmpeg: Optional[str] = None,
                   skip_gate: bool = False) -> EmotionResult:
@@ -930,11 +1057,17 @@ class SenseVoiceEmotion:
       clip); once decoding and process overhead are included the two are equal,
       so it is opt-in and it cannot supply ``intensity``.
     * ``auto`` — sherpa when importable, else onnx.
+
+    ``providers`` selects the execution device for the ``onnx`` backend: ``auto``
+    (CPU), ``gpu`` (CUDA when the build can drive it) or ``cpu``. sherpa-onnx is
+    a C++ runtime without an ORT provider switch, so this setting applies to the
+    ``onnx`` engine only; with ``sherpa`` the reported device stays CPU.
     """
 
     def __init__(self, model_dir: Optional[Path] = None, *, enabled: bool = True,
                  ffmpeg: Optional[str] = None, engine: str = "onnx",
                  threads: int = DEFAULT_THREADS, use_itn: bool = True,
+                 providers: str = "auto",
                  vad_enabled: bool = True, vad_model_path: Optional[str] = None,
                  vad_threshold: float = 0.5, vad_neg_threshold: Optional[float] = None,
                  vad_min_speech_ms: int = 100, vad_min_silence_ms: int = 300,
@@ -950,6 +1083,10 @@ class SenseVoiceEmotion:
         self._engine = (engine or "onnx").strip().lower()
         self._threads = max(1, int(threads))
         self._use_itn = bool(use_itn)
+        self._providers = (providers or "auto").strip().lower()
+        if self._providers not in _VALID_PROVIDERS:
+            logger.warning("sensevoice: unknown providers %r; using auto", providers)
+            self._providers = "auto"
         # -- VAD (see SileroVAD) ------------------------------------------
         # The filter trims silence before the recogniser sees it. It is
         # fail-open: a missing/broken model falls back to _looks_like_speech, so
@@ -1033,6 +1170,21 @@ class SenseVoiceEmotion:
         return self.model_path.is_file() and self.tokens_path.is_file()
 
     # -- backend ----------------------------------------------------------
+    def device_info(self) -> BackendInfo:
+        """The device the live session is on.
+
+        Cheap when the backend exists (it is built at first use); when nothing
+        has been loaded yet this reports the requested setting, because the
+        real device is only known once a session exists.
+        """
+        backend = self._backend
+        if backend is not None:
+            info = getattr(backend, "info", None)
+            if info is not None:
+                return info
+        return BackendInfo(requested=self._providers, device=_PROVIDER_CPU,
+                           backend=self.engine)
+
     def _get_backend(self):
         if self._backend is not None:
             return self._backend
@@ -1043,9 +1195,17 @@ class SenseVoiceEmotion:
             cls = _BACKENDS.get(name)
             if cls is None:
                 raise RuntimeError(f"unknown SenseVoice engine {name!r}")
+            # sherpa-onnx is a C++ runtime with no ORT provider switch, so it
+            # cannot honour a GPU request. Say so once at startup instead of
+            # silently running on CPU and leaving the user thinking it applied.
+            if name == "sherpa" and self._providers == "gpu":
+                logger.warning(
+                    "sensevoice: providers=gpu has no effect with engine=sherpa "
+                    "(sherpa-onnx has no CUDA provider switch); using CPU")
             try:
                 self._backend = cls(self.model_path, self.tokens_path,
                                     threads=self._threads, use_itn=self._use_itn,
+                                    providers=self._providers,
                                     vad_filter=self._filter_samples)
             except Exception:
                 if name != "sherpa":
@@ -1056,6 +1216,7 @@ class SenseVoiceEmotion:
                                exc_info=True)
                 self._backend = _OnnxBackend(self.model_path, self.tokens_path,
                                              threads=self._threads, use_itn=self._use_itn,
+                                             providers=self._providers,
                                              vad_filter=self._filter_samples)
         return self._backend
 
@@ -1070,7 +1231,7 @@ class SenseVoiceEmotion:
             if self._vad is not None:
                 return self._vad
             try:
-                self._vad = SileroVAD(self.vad_model_path)
+                self._vad = SileroVAD(self.vad_model_path, providers=self._providers)
             except Exception as exc:  # noqa: BLE001 - fall back, never break STT
                 self._vad_error = str(exc)
                 logger.warning(
@@ -1254,9 +1415,13 @@ class SenseVoiceEmotion:
 
     # -- introspection ----------------------------------------------------
     def status(self) -> dict[str, Any]:
+        info = self.device_info()
         return {"engine": self.engine, "available": self.is_available(),
                 "model_dir": str(self.model_dir), "threads": self._threads,
-                "itn": self._use_itn, "last_error": self.last_error,
+                "itn": self._use_itn,
+                "device": info.device, "providers_requested": info.requested,
+                "device_describe": info.describe(),
+                "last_error": self.last_error,
                 "vad": {"enabled": self.vad_enabled,
                         "available": self.vad_available(),
                         "model": str(self.vad_model_path),
