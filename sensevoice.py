@@ -1001,13 +1001,23 @@ class _AudioCppBackend:
     """
 
     def __init__(self, base_url: str, *, model: str = "sense_asr",
-                 language: Optional[int] = None, timeout: float = 120.0):
+                 language: Optional[int] = None, timeout: float = 120.0,
+                 server_exe: Optional[str] = None,
+                 server_config: Optional[str] = None,
+                 start_timeout: float = 90.0):
         self.base_url = base_url.rstrip("/")
         self.model = model
         self._language = language
         self.timeout = timeout
         self._lock = threading.Lock()
         self.last_error: Optional[str] = None
+        # Optional autostart: when the endpoint is down and these are set, the
+        # backend spawns the audio.cpp server itself (same child-process pattern
+        # the TTS side of this plugin uses) and waits for /health.
+        self._server_exe = server_exe
+        self._server_config = server_config
+        self._start_timeout = start_timeout
+        self._server_proc: Optional[subprocess.Popen] = None
 
     @property
     def device_info(self) -> BackendInfo:
@@ -1016,6 +1026,60 @@ class _AudioCppBackend:
         return BackendInfo(requested="gpu",
                            device="Vulkan/CUDA (audio.cpp server)",
                            backend="audiocpp")
+
+    def _healthy(self) -> bool:
+        try:
+            with urllib.request.urlopen(self.base_url + "/health", timeout=3) as resp:
+                return resp.status == 200
+        except Exception:  # noqa: BLE001 - any failure means "not up yet"
+            return False
+
+    def ensure_server(self) -> bool:
+        """True when the endpoint is serving; starts the server when it can.
+
+        The server is a child of this process (CREATE_NO_WINDOW, never a window
+        or focus steal): it dies with the gateway, and a gateway restart simply
+        finds the old one still healthy and reuses it. Model load takes ~15-20 s,
+        so callers on the request path should treat a False as "retry next
+        utterance", not a hard failure.
+        """
+        if self._healthy():
+            return True
+        exe, cfg = self._server_exe, self._server_config
+        if not exe or not Path(exe).is_file():
+            return False
+        cmd = [exe]
+        if cfg:
+            cmd += ["--config", cfg]
+        else:
+            cmd += ["--backend", "vulkan"]
+        kwargs: dict[str, Any] = {}
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            # cwd = the install dir: the server resolves its bundled assets
+            # (assets/framework/models/silero_vad) relative to the working dir.
+            self._server_proc = subprocess.Popen(
+                cmd, cwd=str(Path(exe).parent),
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL, **kwargs)
+        except Exception as exc:  # noqa: BLE001
+            self.last_error = f"audio.cpp autostart failed: {exc}"
+            logger.warning("sensevoice: %s", self.last_error)
+            return False
+        deadline = time.time() + self._start_timeout
+        while time.time() < deadline:
+            if self._server_proc.poll() is not None:
+                self.last_error = "audio.cpp server exited during startup"
+                logger.warning("sensevoice: %s", self.last_error)
+                return False
+            if self._healthy():
+                logger.info("sensevoice: audio.cpp server started (%s)", exe)
+                return True
+            time.sleep(1.0)
+        self.last_error = "audio.cpp server did not become healthy in time"
+        logger.warning("sensevoice: %s", self.last_error)
+        return False
 
     def _build_wav(self, path: Path) -> bytes:
         # audio.cpp converts to 16 kHz mono internally, so pass the original file
@@ -1041,11 +1105,20 @@ class _AudioCppBackend:
             f"\r\n--{boundary}--\r\n".encode(),
         ])
         headers = {"Content-Type": f"multipart/form-data; boundary={boundary}"}
-        try:
+
+        def _post() -> dict:
             req = urllib.request.Request(url, data=body, headers=headers,
-                                        method="POST")
+                                         method="POST")
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                payload = json.loads(resp.read().decode("utf-8", "replace"))
+                return json.loads(resp.read().decode("utf-8", "replace"))
+
+        try:
+            if not self._healthy():
+                # Endpoint down: try to start the server once, then proceed.
+                # A failure here is not fatal — the request below surfaces the
+                # real error if the server never came up.
+                self.ensure_server()
+            payload = _post()
             text = (payload.get("text") or "").strip()
             if not text:
                 # Empty transcript is silence, not an error — same envelope the
@@ -1138,7 +1211,9 @@ class SenseVoiceEmotion:
                  vad_threshold: float = 0.5, vad_neg_threshold: Optional[float] = None,
                  vad_min_speech_ms: int = 100, vad_min_silence_ms: int = 300,
                  vad_speech_pad_ms: int = 100,
-                 audiocpp_base_url: Optional[str] = None):
+                 audiocpp_base_url: Optional[str] = None,
+                 audiocpp_server_exe: Optional[str] = None,
+                 audiocpp_server_config: Optional[str] = None):
         if model_dir:
             self.model_dir = Path(model_dir)
         elif os.environ.get("SENSEVOICE_ONNX_DIR"):
@@ -1173,6 +1248,10 @@ class SenseVoiceEmotion:
         # Remote audio.cpp server (gpu). When set, recognise() posts audio to it
         # instead of running the local int8 ONNX session.
         self._audiocpp_base_url = (audiocpp_base_url or "").strip().rstrip("/") or None
+        # Optional autostart: explicit server binary/config, else auto-detected
+        # from $HERMES_HOME/models/audio_cpp_vulkan/ when present.
+        self._audiocpp_server_exe = (audiocpp_server_exe or "").strip() or None
+        self._audiocpp_server_config = (audiocpp_server_config or "").strip() or None
 
         # True once a successful warm decode has run (distinguishes "session
         # built" from "kernels warmed"; only the latter makes the next real call
@@ -1184,6 +1263,19 @@ class SenseVoiceEmotion:
         self._preload_lock = threading.Lock()
         self._lock = threading.Lock()
         self.last_error = ""
+
+    def _audiocpp_server_paths(self) -> tuple[Optional[str], Optional[str]]:
+        """(exe, config) for autostart: explicit settings win, then the stable
+        deploy under $HERMES_HOME/models/audio_cpp_vulkan/."""
+        exe, cfg = self._audiocpp_server_exe, self._audiocpp_server_config
+        if exe:
+            return exe, cfg
+        default_dir = models_root() / "audio_cpp_vulkan"
+        auto_exe = default_dir / "audiocpp_server.exe"
+        if auto_exe.is_file():
+            auto_cfg = default_dir / "server.json"
+            return str(auto_exe), (str(auto_cfg) if auto_cfg.is_file() else None)
+        return None, None
 
     # -- paths ------------------------------------------------------------
     @property
@@ -1277,8 +1369,11 @@ class SenseVoiceEmotion:
             # Remote audio.cpp server (gpu) takes precedence when configured; it
             # runs SenseVoice in an external process on the requested GPU.
             if self._audiocpp_base_url:
+                exe, cfg = self._audiocpp_server_paths()
                 self._backend = _AudioCppBackend(self._audiocpp_base_url,
-                                                 model="sense_asr")
+                                                 model="sense_asr",
+                                                 server_exe=exe,
+                                                 server_config=cfg)
                 return self._backend
             name = self.engine
             cls = _BACKENDS.get(name)
@@ -1425,10 +1520,15 @@ class SenseVoiceEmotion:
                 time.sleep(delay)
             if not self.is_available():
                 return
-            # Remote GPU backend: nothing to warm locally — the audio.cpp server
-            # already runs its own VAD and the session is server-resident. Skip
-            # building an unused local ORT session and Silero VAD here.
+            # Remote GPU backend: warm the audio.cpp server itself (model load
+            # ~15-20 s) so the first utterance is fast. Nothing local to build —
+            # the server runs its own VAD and stays resident between calls.
             if self._audiocpp_base_url:
+                try:
+                    self._get_backend().ensure_server()
+                except Exception:  # noqa: BLE001 - warming is an optimisation
+                    logger.debug("sensevoice: audio.cpp server warm failed",
+                                 exc_info=True)
                 return
             # One load at a time: a second preload racing the first would build a
             # second ORT session, and the loser's object is leaked.

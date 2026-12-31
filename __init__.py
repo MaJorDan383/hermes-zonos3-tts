@@ -3400,6 +3400,12 @@ def register(ctx) -> None:  # noqa: ANN001 - host-provided plugin context
                 vad_min_silence_ms=int(_setting(ctx, "vad_min_silence_ms", 300) or 0),
                 vad_speech_pad_ms=int(_setting(ctx, "vad_speech_pad_ms", 100) or 0),
                 audiocpp_base_url=_ac_url,
+                # Optional explicit server binary/config for autostart; empty
+                # means auto-detect $HERMES_HOME/models/audio_cpp_vulkan/.
+                audiocpp_server_exe=(str(_setting(ctx, "audiocpp_server_exe", "") or "")
+                                    or None),
+                audiocpp_server_config=(str(_setting(ctx, "audiocpp_server_config", "") or "")
+                                        or None),
             )
             # Preload the recogniser now, in the background. Nothing on the
             # relay's `/voice/transcribe` path warms a plugin STT provider — the
