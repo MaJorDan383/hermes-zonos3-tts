@@ -1,9 +1,11 @@
-"""Focused checks for the `sensevoice_providers` (cpu/gpu/auto) setting.
+"""Focused checks that the onnx STT backend runs on the CPU only.
+
+The plugin has no GPU path: the int8 export is latency-bound and CUDA buys
+nothing on utterances this size, so ``providers`` no longer moves the session
+off the CPU. These checks pin that behaviour and that transcription still
+works.
 
 Run:  python test_providers_check.py
-Uses the plugin's own sensevoice module directly; no Hermes `agent` package needed.
-
-Every assertion goes through check() so the pass/fail tally is real.
 """
 import sys
 from pathlib import Path
@@ -32,124 +34,75 @@ def expect(cond, msg):
         raise AssertionError(msg)
 
 
-print(f"ort {ort.__version__}; providers={ort.get_available_providers()}")
-has_cuda = 'CUDAExecutionProvider' in ort.get_available_providers()
-print(f"CUDA available: {has_cuda}\n")
+print(f"ort {ort.__version__}; providers={ort.get_available_providers()}\n")
 
-# 1. resolution table
-print('1. provider resolution')
-cases = {
-    'auto': 'CPUExecutionProvider',
-    'cpu': 'CPUExecutionProvider',
-    'gpu': 'CUDAExecutionProvider' if has_cuda else 'CPUExecutionProvider',
-}
-for req, want_dev in cases.items():
+# 1. resolution: everything maps to the CPU provider, never CUDA
+print('1. provider resolution always -> CPU')
+cases = ('auto', 'cpu', 'gpu', 'nonsense')
+for req in cases:
     try:
         info = sv._resolve_providers(ort, req)
-        if req == 'gpu' and has_cuda:
-            # Pre-build, the device is still CPU (pending); what matters is that
-            # the provider list asks for CUDA and describe() does not claim a
-            # fallback that has not happened yet.
-            check(f"resolve {req} asks for CUDA",
-                  sv._PROVIDER_CUDA in (info.active or []),
-                  f"active={info.active}")
-            check(f"resolve {req} does not claim a false fallback",
-                  'fell back' not in info.describe(), info.describe())
-        else:
-            check(f"resolve {req} -> {want_dev}", info.device == want_dev,
-                  f"got {info.device}")
+        check(f"resolve {req!r} -> CPUExecutionProvider",
+              info.device == 'CPUExecutionProvider', f"got {info.device}")
+        check(f"resolve {req!r} never asks for CUDA",
+              sv._PROVIDER_CPU in (info.active or [])
+              and 'CUDAExecutionProvider' not in (info.active or []),
+              f"active={info.active}")
     except Exception as exc:  # noqa: BLE001
-        check(f"resolve {req}", False, repr(exc))
+        check(f"resolve {req!r}", False, repr(exc))
 
-try:
-    info = sv._resolve_providers(ort, 'nonsense')
-    check("invalid value falls back to auto/CPU",
-          info.requested == 'auto' and info.device == 'CPUExecutionProvider',
-          f"got {info.requested}/{info.device}")
-except Exception as exc:  # noqa: BLE001
-    check("invalid value handled", False, repr(exc))
-
-# 2. session builds and reports truthfully
+# 2. session builds and reports CPU
 print('\n2. session device reporting')
-for req, want in cases.items():
+for req in cases:
     try:
         be = sv._OnnxBackend(MODEL, TOKENS, threads=1, providers=req)
-        info = be.device_info
-        check(f"session {req} device", info.device == want,
-              f"got {info.device}, expected {want}")
-        if req in ('cpu', 'gpu') and (req == 'cpu' or has_cuda):
-            check(f"session {req} no bogus fallback",
-                  'fell back' not in info.describe(),
-                  info.describe())
+        check(f"session {req!r} device == CPUExecutionProvider",
+              be.device_info.device == 'CPUExecutionProvider',
+              f"got {be.device_info.device}")
+        check(f"session {req!r} no GPU claim",
+              'cuda' not in be.device_info.describe().lower(),
+              be.device_info.describe())
     except Exception as exc:  # noqa: BLE001
-        check(f"session {req} builds", False, repr(exc))
+        check(f"session {req!r} builds", False, repr(exc))
 
-# 3. GPU on a CPU-only build must degrade, not raise
-print('\n3. graceful degradation on CPU-only build')
-if not has_cuda:
-    try:
-        det = sv.SenseVoiceEmotion(model_dir=MODEL.parent, engine='onnx',
-                                  threads=1, providers='gpu', vad_enabled=True)
-        info = det.device_info()
-        check("gpu requested on CPU-only build stays on CPU",
-              info.device == 'CPUExecutionProvider', info.device)
-        check("fallback is reported in status text",
-              'fell back' in info.describe(), info.describe())
-        r = det.recognise(AUDIO)
-        check("still transcribes after gpu request", r.ok and bool(r.text),
-              repr(r.text[:60]))
-    except Exception as exc:  # noqa: BLE001
-        check("graceful degradation", False, repr(exc))
-else:
-    print('  skip  (CUDA build present; fallback path not exercised here)')
+# 3. a stale gpu request still transcribes and reports CPU (no raise)
+print('\n3. gpu request does not raise; still transcribes on CPU')
+try:
+    det = sv.SenseVoiceEmotion(model_dir=MODEL.parent, engine='onnx',
+                              threads=1, providers='gpu', vad_enabled=True)
+    info = det.device_info()
+    check("gpu request reports CPU", info.device == 'CPUExecutionProvider',
+          info.device)
+    check("status text says CPU, not CUDA",
+          'cuda' not in info.describe().lower(), info.describe())
+    r = det.recognise(AUDIO)
+    check("still transcribes after gpu request", r.ok and bool(r.text),
+          repr((r.text or '')[:60]))
+except Exception as exc:  # noqa: BLE001
+    check("gpu request handled gracefully", False, repr(exc))
 
-# 4. device choice does not change the *content* of the transcript
-# (tokenization can render "Zonos" vs "Zono" differently across providers --
-# a known int8/backend quirk -- so compare word sets with that swap tolerated).
-def _words(t):
-    return set(" ".join(str(t or "").lower().split()).split())
+# 4. transcript is correct and consistent
+print('\n4. transcription produces the expected text')
+try:
+    det = sv.SenseVoiceEmotion(model_dir=MODEL.parent, engine='onnx',
+                              threads=2, providers='cpu', vad_enabled=True)
+    r = det.recognise(AUDIO)
+    check("transcript is non-empty", bool(r.text and r.text.strip()),
+          repr((r.text or '')[:60]))
+    check("transcript mentions the known phrase",
+          'graphics card' in (r.text or '').lower(),
+          repr((r.text or '')[:80]))
+except Exception as exc:  # noqa: BLE001
+    check("transcription", False, repr(exc))
 
-texts, ok = {}, True
-KNOWN_SWAP = {'zono', 'zonos'}
-for req in ('cpu', 'gpu', 'auto'):
-    try:
-        det = sv.SenseVoiceEmotion(model_dir=MODEL.parent, engine='onnx',
-                                  threads=2, providers=req, vad_enabled=True)
-        texts[req] = det.recognise(AUDIO).text
-    except Exception as exc:  # noqa: BLE001
-        texts[req] = f'ERROR: {exc}'
-
-base = _words(texts['cpu'])
-for req, txt in texts.items():
-    w = _words(txt)
-    if txt.startswith('ERROR'):
-        ok = False
-        continue
-    if w == base:
-        continue
-    # Tolerate exactly one token differing between the int8 ("Zono") and
-    # FP32/CUDA ("Zonos") renderings: the diff is the pair {zono, zonos}.
-    diff = (w - base) | (base - w)
-    if diff == {'zono', 'zonos'}:
-        continue
-    ok = False
-    print(f'  note: {req} differs: {txt[:60]!r}')
-
-check("all three settings produce equivalent transcripts",
-      ok and all(texts.values()),
-      str({k: v[:40] for k, v in texts.items()}))
-check("transcription actually produced text", bool(texts.get('cpu')),
-      repr(texts.get('cpu', '')[:60]))
-
-# 5. sherpa engine is not claimed to use GPU
-print('\n5. sherpa engine is not claimed to use GPU')
-info = sv.BackendInfo(requested='gpu', device='CPUExecutionProvider',
-                      backend='sherpa')
+# 5. sherpa engine is CPU-only and does not claim GPU
+print('\n5. sherpa engine reports CPU')
+info = sv.BackendInfo(requested='cpu', device='CPUExecutionProvider',
+                     backend='sherpa')
 check("sherpa reports CPU", info.device == 'CPUExecutionProvider', info.device)
-# sherpa has no ORT providers at all, so a "gpu" request cannot be honoured and
-# must say so rather than implying a silent CUDA fallback.
-check("sherpa explains it cannot use GPU",
-      'sherpa' in info.describe() and 'CPU' in info.describe(),
+check("sherpa describe says CPU",
+      'cpuexecutionprovider' in info.describe().lower()
+      and 'cuda' not in info.describe().lower(),
       info.describe())
 
 print('\n' + '=' * 60)

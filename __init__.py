@@ -3382,10 +3382,10 @@ def register(ctx) -> None:  # noqa: ANN001 - host-provided plugin context
                 enabled=_bool_setting(ctx, "emotion_stt", True),
                 engine=str(_setting(ctx, "sensevoice_engine", "onnx") or "onnx"),
                 threads=int(_setting(ctx, "sensevoice_threads", 2) or 2),
-                # Execution device for the onnx engine: auto|gpu|cpu. gpu falls
-                # back to CPU when the build lacks CUDA, and the truth is
-                # reported through detector.status()["device"].
-                providers=str(_setting(ctx, "sensevoice_providers", "auto") or "auto"),
+                                # The onnx engine is CPU-only; the setting is kept for wiring
+                                # stability but always resolves to the CPU provider (there is no
+                                # GPU path). status()["device"] reports the truth.
+                                providers=str(_setting(ctx, "sensevoice_providers", "cpu") or "cpu"),
                 # Silero VAD filter: trims silence before recognition and gates
                 # out clips with no speech. On by default; any failure falls back
                 # to the built-in heuristic so it can never stop transcription.

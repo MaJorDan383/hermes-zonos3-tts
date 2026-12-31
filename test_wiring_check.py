@@ -1,8 +1,9 @@
-"""Verify the plugin wires `sensevoice_providers` into the detector.
+"""Verify the plugin wires the provider setting into the detector as CPU-only.
 
-The plugin's __init__.py imports Hermes' `agent` package at module scope, which
-isn't importable outside a Hermes process, so this checks the wiring by reading
-the actual construction site and the sensevoice signatures.
+The onnx backend is CPU-only by design: the plugin passes a providers value
+through to SenseVoiceEmotion, which always resolves to the CPU provider. This
+checks the wiring (the setting is read and passed, the signatures exist) and
+that the construction site no longer asks for CUDA.
 
 Run:  python test_wiring_check.py
 """
@@ -35,35 +36,37 @@ check("plugins.py passes providers= to SenseVoiceEmotion",
       "providers=" in call)
 check("plugins.py reads the sensevoice_providers setting",
       'sensevoice_providers' in call)
-check("plugins.py default is auto",
-      '"auto"' in call.split("providers=")[1][:80])
+check("plugins.py default is cpu",
+      '"cpu"' in call.split("providers=")[1][:80])
 check("plugins.py passes threads alongside (no kwarg loss)",
       "threads=" in call)
 
-# The detector must accept the kwarg and default sanely.
+# The detector must accept the kwarg and default to CPU.
 sig = inspect.signature(sv.SenseVoiceEmotion.__init__)
 check("SenseVoiceEmotion accepts providers kwarg", 'providers' in sig.parameters)
-check("providers defaults to auto",
-      sig.parameters['providers'].default == 'auto',
+check("providers defaults to cpu",
+      sig.parameters['providers'].default == 'cpu',
       str(sig.parameters['providers'].default))
 
 be_sig = inspect.signature(sv._OnnxBackend.__init__)
 check("_OnnxBackend accepts providers kwarg", 'providers' in be_sig.parameters)
-check("_OnnxBackend defaults to auto",
-      be_sig.parameters['providers'].default == 'auto')
+check("_OnnxBackend defaults to cpu",
+      be_sig.parameters['providers'].default == 'cpu')
 
 check("SileroVAD accepts providers kwarg",
       'providers' in inspect.signature(sv.SileroVAD.__init__).parameters)
 
-# The backend must thread it into the session (which forwards it to the ORT
-# provider list and builds the real session).
+# The backend resolves the setting into a real CPU session.
 be_src = inspect.getsource(sv._OnnxBackend.__init__)
 check("_OnnxBackend passes providers to the session",
       "_resolve_providers" in be_src
       and "_build_session(ort, model_path, opts, self.info)" in be_src)
-check("_OnnxBackend resolves providers into a real session",
-      "_build_session(ort, model_path, opts, self.info)" in be_src
-      and "providers=info.active" in inspect.getsource(sv._build_session))
+check("_build_session builds a CPU-only session",
+      "providers=list(info.active)" in inspect.getsource(sv._build_session)
+      and "_PROVIDER_CPU" in inspect.getsource(sv._build_session))
+check("no CUDA provider is ever requested",
+      "CUDAExecutionProvider" not in inspect.getsource(sv._build_session)
+      and "CUDAExecutionProvider" not in inspect.getsource(sv._resolve_providers))
 
 # status() must expose the real device.
 st = inspect.getsource(sv.SenseVoiceEmotion.status)
@@ -71,7 +74,7 @@ check("status() exposes device", '"device"' in st and 'device_info()' in st)
 check("status() exposes the requested setting",
       'providers_requested' in st)
 
-# The VAD must be constructed with the provider setting too.
+# The VAD is constructed with the provider setting too.
 vad_call = plugin_src[plugin_src.index("vad_speech_pad_ms="):]
 check("detector threads providers to the VAD",
       "SileroVAD(self.vad_model_path, providers=self._providers)" in

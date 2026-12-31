@@ -1,15 +1,15 @@
-"""End-to-end: a detector built from a settings-like dict, re-read, and checked.
+"""Reload/isolation checks: each engine instance builds its own CPU session.
 
-Simulates what the plugin does: read config -> construct detector -> use it.
-Verifies the setting is honoured across construction and that re-creating with a
-different value actually changes the device (no stale singleton).
+The plugin is CPU-only, so a second instance built with a (stale) gpu request
+must still get its own CPU session and must not inherit the first instance's.
+
+Run:  python test_reload_check.py
 """
 import sys
 from pathlib import Path
 
 PLUGIN = Path(r'C:/Users/MaJor/AppData/Local/hermes/plugins/zonos3-tts')
 sys.path.insert(0, str(PLUGIN))
-
 import sensevoice as sv  # noqa: E402
 
 RESULTS = []
@@ -21,9 +21,13 @@ def check(name, cond, detail=''):
     print(f"  {'PASS' if ok else 'FAIL'}  {name}" + (f"  [{detail}]" if detail else ''))
 
 
+def expect(cond, msg):
+    if not cond:
+        raise AssertionError(msg)
+
+
 MODEL = Path(r'C:/Users/MaJor/AppData/Local/hermes/models/sensevoice-onnx')
 AUDIO = r'C:/Users/MaJor/AppData/Local/hermes/cache/zonos3_demo/neutral.wav'
-has_cuda = 'CUDAExecutionProvider' in __import__('onnxruntime').get_available_providers()
 
 
 def build(providers):
@@ -33,7 +37,7 @@ def build(providers):
         providers=providers, vad_enabled=True)
 
 
-print(f"CUDA available: {has_cuda}\n")
+print('building on CPU-only backend\n')
 
 # First construction with cpu
 d1 = build('cpu')
@@ -41,12 +45,12 @@ d1.recognise(AUDIO)
 check("cpu build reports CPU", d1.device_info().device == 'CPUExecutionProvider',
       d1.device_info().device)
 
-# A fresh instance with gpu (or CPU fallback) must NOT inherit d1's session.
+# A fresh instance with gpu (still CPU-only) must NOT inherit d1's session.
 d2 = build('gpu')
 d2.recognise(AUDIO)
-expect_dev = 'CUDAExecutionProvider' if has_cuda else 'CPUExecutionProvider'
-check("second instance with gpu reports its own device",
-      d2.device_info().device == expect_dev, d2.device_info().device)
+check("second instance with gpu reports its own CPU device",
+      d2.device_info().device == 'CPUExecutionProvider',
+      d2.device_info().device)
 check("first instance unaffected by second",
       d1.device_info().device == 'CPUExecutionProvider',
       d1.device_info().device)
@@ -55,7 +59,7 @@ check("first instance unaffected by second",
 d1.unload()
 d3 = build('cpu')
 d3.recognise(AUDIO)
-check("after unload+rebuild, device follows new setting",
+check("after unload+rebuild, device is CPU",
       d3.device_info().device == 'CPUExecutionProvider',
       d3.device_info().device)
 
@@ -64,11 +68,13 @@ st = build('gpu').status()
 check("status() has device + providers_requested",
       'device' in st and 'providers_requested' in st,
       f"device={st.get('device')} requested={st.get('providers_requested')}")
+check("status device is CPU", st.get('device') == 'CPUExecutionProvider',
+      st.get('device'))
 
 # And the transcript still works after all that
 r = build('gpu').recognise(AUDIO)
 check("transcription works after reconfiguring", r.ok and bool(r.text),
-      repr(r.text[:50]))
+      repr((r.text or '')[:50]))
 
 print('\n' + '=' * 60)
 failed = [n for n, ok in RESULTS if not ok]

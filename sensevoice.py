@@ -31,15 +31,13 @@ Both backends emit the same :class:`EmotionResult`.
 
 Execution device
 ----------------
-``providers`` (``auto|gpu|cpu``) selects the ORT execution provider for the
-``onnx`` backend. ``auto`` (the default) does *not* mean "GPU if it is present":
-the int8 export is latency-bound and GPU buys nothing on utterances this size,
-while building a CUDA context costs seconds. Only an explicit ``gpu`` moves the
-session to ``CUDAExecutionProvider``. If the requested device cannot be used the
-session falls back to CPU, and the truth is reported through
-:class:`BackendInfo.device` so status and logs never claim a GPU that is not
-running the inference. Note that the ``onnxruntime`` build Hermes ships is
-CPU-only — ``onnxruntime-gpu`` plus its cuDNN/cuBLAS DLLs is what ``gpu`` needs.
+The ``onnx`` backend always runs on the CPU (``CPUExecutionProvider``). The
+int8 export is latency-bound — GPU buys nothing on utterances this size and
+building a CUDA context costs seconds — so there is no GPU path in this plugin.
+If the requested device cannot be used the session reports the truth through
+:class:`BackendInfo.device`, so status and logs never claim a device that is not
+running the inference. (The ``onnxruntime`` build Hermes ships is CPU-only;
+``onnxruntime-gpu`` is not used anywhere.)
 
 Why this needs no tokenizer
 --------------------------
@@ -80,60 +78,40 @@ logger = logging.getLogger(__name__)
 
 SR = 16000
 
-# Execution providers, as onnxruntime names them. ``auto`` is the historical
-# behaviour: CPU only. The plugin must not silently adopt a GPU that the build
-# cannot actually drive, so anything else needs an explicit request.
-_PROVIDER_CUDA = "CUDAExecutionProvider"
+# Execution provider, as onnxruntime names it. The plugin runs the int8 export
+# on the CPU only: it is latency-bound and GPU buys nothing on utterances this
+# size, so there is no CUDA path to validate or degrade from.
 _PROVIDER_CPU = "CPUExecutionProvider"
-_VALID_PROVIDERS = ("auto", "gpu", "cpu")
 
 
 @dataclass
 class BackendInfo:
     """What the live session is actually running on.
 
-    ``requested`` is what the user asked for; ``device`` is what the session
-    really uses, and may differ when a GPU is requested but unavailable (or the
-    ONNX build has no CUDA provider at all). Reporting the truth matters: the
-    plugin's own status text and logs have previously claimed "CPU-only" by
-    construction, so a GPU setting that silently did nothing would be invisible.
+    ``device`` is the ORT execution provider the session is running on. The
+    ``onnx`` backend is CPU-only by design, so this is always
+    ``CPUExecutionProvider``; the field is kept (rather than removed) so callers
+    and status output keep a stable shape and can show the truth if a backend
+    ever reports something else. ``active`` lists the providers handed to ORT.
     """
 
-    requested: str = "auto"
+    requested: str = "cpu"
     device: str = _PROVIDER_CPU
     backend: str = "onnx"
     note: str = ""
-    # Providers handed to ORT: the request first, then CPU as a safety net.
+    # Providers handed to ORT. The plugin always builds a CPU-only session, so
+    # this is the CPU provider; kept for introspection/status.
     active: list[str] = field(default_factory=lambda: [_PROVIDER_CPU])
-
-    @property
-    def is_gpu(self) -> bool:
-        return self.device == _PROVIDER_CUDA
 
     def describe(self) -> str:
         """One-line, truthful description for logs and status.
 
         ``device`` is only authoritative once a session has been built (the
-        backend calls :meth:`_build_session` for that). A backend whose device
-        is CPU but whose ``active`` list contains CUDA and which was never built
-        is reporting *pending*, not a fallback -- so it must not say "fell back".
+        backend calls :meth:`_build_session` for that). Before that it is the
+        default CPU provider, which is accurate here because the plugin has no
+        GPU path to fall back from.
         """
-        if self.requested == "auto":
-            # Nothing was asked for; CPU is the default and not a "fallback".
-            return f"{self.backend} on {self.device.lower()}"
-        # Compare intent to outcome in the same namespace: the request is the
-        # short name ("gpu"), the device is the ORT provider name.
-        wanted = _PROVIDER_CUDA if self.requested == "gpu" else _PROVIDER_CPU
-        if self.device == wanted:
-            return f"{self.backend} on {self.device.lower()}"
-        # A GPU request that is still pending its session build is not a
-        # fallback yet: _build_session upgrades it once CUDA is proven.
-        if self.requested == "gpu" and _PROVIDER_CUDA in (self.active or []):
-            return f"{self.backend} on {self.device.lower()} (GPU pending session build)"
-        why = f" (requested {self.requested})"
-        if self.note:
-            why += f": {self.note}"
-        return f"{self.backend} on {self.device.lower()} — fell back CPU{why}"
+        return f"{self.backend} on {self.device.lower()}"
 
 
 class AudioDecodeError(RuntimeError):
@@ -592,256 +570,46 @@ DEFAULT_VAD_MODEL = "silero/silero_vad.onnx"
 
 
 def _resolve_providers(ort, requested: str, *, threads: int = DEFAULT_THREADS) -> BackendInfo:
-    """Turn the ``providers`` setting into a concrete, verified provider list.
+    """The ``onnx`` backend is CPU-only: report the CPU provider.
 
-    Order matters: ORT tries providers in the order given and falls back per node,
-    so a GPU that cannot run a node silently degrades rather than erroring. We
-    therefore build the *requested* list first and confirm what actually ended up
-    active by building a throwaway session-free probe of ORT's own provider list —
-    the authoritative signal is ``InferenceSession.get_providers()``, which is why
-    the caller checks it after construction.
-
-    ``auto`` maps to CPU only, deliberately: the int8 export is latency-bound and
-    paying a CUDA context build for a model that runs in ~0.4 s on CPU is a net
-    loss. ``gpu`` is the only path that may use CUDA, and it degrades to CPU with
-    a recorded reason rather than raising, so a user who flips the switch on a
-    machine without GPU support still gets transcription.
+    Kept as a separate resolver so the call sites stay uniform and so the
+    device/note plumbing has one place to live. There is no GPU path to select:
+    the int8 export is latency-bound and CUDA buys nothing on utterances this
+    size, so ``providers`` no longer moves the session off the CPU. Any value
+    (including ``gpu``, if a caller still passes it) resolves to the CPU
+    provider rather than failing, so STT keeps working and the reported device
+    stays truthful.
     """
-    requested = (requested or "auto").strip().lower()
-    if requested not in _VALID_PROVIDERS:
-        logger.warning("sensevoice: unknown providers %r; using auto", requested)
-        requested = "auto"
-
-    if requested == "cpu":
-        return BackendInfo(requested=requested, device=_PROVIDER_CPU,
-                           backend="onnx")
-
-    available = []
-    try:
-        available = list(ort.get_available_providers())
-    except Exception:  # noqa: BLE001 - a broken build must not break STT
-        available = []
-
-    if _PROVIDER_CUDA not in available:
-        # CUDA is not even offered by this ORT build. Honour `gpu` as an
-        # explicit request: do not silently pretend it worked, but still
-        # degrade to CPU so STT keeps running. Build with CPU explicitly so
-        # the session is CPU-only and the reason is recorded in `note`.
-        return BackendInfo(
-            requested=requested, device=_PROVIDER_CPU, backend="onnx",
-            active=[_PROVIDER_CPU],
-            note="this onnxruntime build has no CUDAExecutionProvider "
-                 "(CPU-only build, or onnxruntime-gpu not installed); using CPU")
-
+    requested = (requested or "cpu").strip().lower()
+    if requested not in ("cpu", "auto", "gpu"):
+        logger.warning("sensevoice: unknown providers %r; using cpu", requested)
+        requested = "cpu"
+    # The session is always built CPU-only; note that a stale "gpu" request does
+    # not error, it simply is not honoured, and status reports the CPU truth.
+    note = ""
     if requested == "gpu":
-        # CUDA first, CPU as the safety net for any node CUDA does not cover.
-        # onnxruntime-gpu>=1.21 ships preload_dlls(), which loads the CUDA/cuDNN/
-        # MSVC DLLs from the nvidia pip packages; without it a GPU build can list
-        # CUDAExecutionProvider and still fail the session with a missing
-        # cublasLt64_12.dll. Documented on the CUDA EP page, so call it first.
-        # NOTE: device stays CPU here and is upgraded to GPU only after
-        # _build_session proves CUDA actually executes a kernel -- a GPU build
-        # that lists CUDAExecutionProvider but is missing cuDNN must not report
-        # GPU, or the status would lie.
-        _preload_dlls()
-        return BackendInfo(requested=requested, device=_PROVIDER_CPU,
-                           backend="onnx",
-                           active=[_PROVIDER_CUDA, _PROVIDER_CPU])
-
-    # auto: stay on CPU unless the caller explicitly asked for a GPU.
-    return BackendInfo(requested=requested, device=_PROVIDER_CPU, backend="onnx")
-
-
-def _preload_dlls() -> None:
-    """Load CUDA/cuDNN/MSVC DLLs via onnxruntime's documented helper.
-
-    ``onnxruntime-gpu`` >= 1.21 provides ``preload_dlls()``, which resolves the
-    CUDA, cuDNN and MSVC runtime DLLs from the ``nvidia_*`` pip packages (or from
-    a CUDA install) before a session is built. This is the supported fix for the
-    failure where a GPU build advertises ``CUDAExecutionProvider`` but session
-    construction dies with "cublasLt64_12.dll is missing".
-
-    It is best-effort: if the installed ORT is older or the DLLs are genuinely
-    absent, this returns quietly and the session build reports the real failure
-    through :meth:`BackendInfo`. Never raises, so it cannot break STT.
-    """
-    try:
-        import onnxruntime as ort
-    except Exception:  # noqa: BLE001
-        return
-    preload = getattr(ort, "preload_dlls", None)
-    if preload is None:
-        # ORT < 1.21 has no helper; the CUDA build must ship its DLLs where the
-        # loader finds them (or the user installs nvidia-* packages plus a
-        # matching ORT). Nothing more we can do portably.
-        logger.debug("sensevoice: onnxruntime %s has no preload_dlls(); "
-                     "relying on DLLs being loadable", getattr(ort, "__version__", "?"))
-        return
-    try:
-        preload()
-    except Exception as exc:  # noqa: BLE001 - degrade to CPU with the real reason
-        logger.warning("sensevoice: preload_dlls() failed (%s); GPU may be "
-                       "unavailable", exc)
+        note = ("gpu is not available in this build (the onnx backend is "
+                "CPU-only); using CPU")
+    return BackendInfo(requested=requested, device=_PROVIDER_CPU,
+                       backend="onnx", active=[_PROVIDER_CPU], note=note)
 
 
 def _build_session(ort, model_path: Path, opts, info: BackendInfo):
-    """Create the session and record what it really ended up using.
+    """Create the CPU-only ORT session and record the device it runs on.
 
-    ORT reports the providers it *registered*, which is not the same as the ones
-    that did the work: a GPU build with cuDNN missing still lists
-    ``CUDAExecutionProvider`` in ``get_providers()`` while executing individual
-    nodes on CPU. So when the user asked for GPU we confirm the CUDA provider
-    can actually run a real kernel by timing a tiny CUDA matmul; only then is
-    ``device`` reported as GPU. Otherwise the honest answer is CPU with a note,
-    because "CUDA active" here would be a lie that hides a broken install.
-
-    If ORT raises outright (a crashing provider DLL, OOM, corrupt model) the
-    caller would otherwise get an unusable backend. We instead retry CPU-only
-    and record why, so STT keeps working with a truthful device.
+    The plugin has no GPU provider path, so this is a plain CPU session: there
+    is no CUDA-to-CPU retry to reason about, and if the build genuinely cannot
+    load the model the exception propagates (a CPU-only model that fails to load
+    is a real error worth surfacing). ``info.active`` is set from the live
+    session so status reports what actually ran.
     """
-    try:
-        session = ort.InferenceSession(str(model_path), sess_options=opts,
-                                      providers=info.active)
-    except Exception as exc:  # noqa: BLE001 - degrade to CPU, never crash STT
-        # A GPU provider can raise at construction when its DLL half-loads
-        # (error 126/13) or is missing a dependency. Retry pure CPU.
-        if info.requested != "gpu" or _PROVIDER_CUDA not in (info.active or []):
-            logger.warning("sensevoice: session build failed (%s); propagating",
-                           exc)
-            raise
-        logger.warning("sensevoice: GPU session build failed (%s); "
-                       "retrying on CPU", exc)
-        info.active = [_PROVIDER_CPU]
-        info.note = (f"GPU session could not be built ({exc.__class__.__name__}: "
-                     f"{exc}); using CPU")
-        try:
-            session = ort.InferenceSession(str(model_path), sess_options=opts,
-                                          providers=[_PROVIDER_CPU])
-        except Exception as exc2:  # noqa: BLE001
-            logger.warning("sensevoice: CPU retry also failed (%s)", exc2)
-            raise
-        info.device = _PROVIDER_CPU
-        return session
-
-    active = list(session.get_providers())
-    info.active = active
-
-    if info.requested != "gpu":
-        # CPU or auto: no GPU claim to validate.
-        info.device = (_PROVIDER_CUDA if _PROVIDER_CUDA in active
-                       else _PROVIDER_CPU)
-        return session
-
-    # Requested GPU: verify CUDA is genuinely functional, not merely listed.
-    if _PROVIDER_CUDA not in active:
-        # The session silently dropped CUDA (typically missing cuDNN/cuBLAS
-        # DLLs) and fell back to CPU-only. Report that honestly.
-        info.device = _PROVIDER_CPU
-        info.note = ("CUDAExecutionProvider was requested but the session fell "
-                     "back to CPU-only (missing CUDA/cuDNN DLLs)")
-        return session
-
-    usable = _cuda_usable(ort, ["CUDAExecutionProvider"])
-    if usable is None:
-        # No `onnx` package to build a probe model; fall back to a functional
-        # check that the real model runs. Weaker than the matmul probe (a
-        # partial CPU fallback could still return plausible numbers) but needs
-        # no extra dependency and catches a totally broken CUDA setup.
-        usable = _model_runs(session, info)
-    if usable:
-        info.device = _PROVIDER_CUDA
-    else:
-        info.device = _PROVIDER_CPU
-        info.note = ("CUDAExecutionProvider is registered but not usable "
-                     "(missing CUDA/cuDNN DLLs, or the probe could not run); "
-                     "running on CPU")
+    session = ort.InferenceSession(str(model_path), sess_options=opts,
+                                  providers=list(info.active))
+    info.active = list(session.get_providers())
+    # The plugin is CPU-only by design; if a future backend ever adds a provider
+    # here, status would show it via this list rather than assume.
+    info.device = _PROVIDER_CPU
     return session
-
-
-def _model_runs(session, info: BackendInfo) -> bool:
-    """Functional check: the real model must return a tensor without raising.
-
-    Weak evidence on its own -- a partial CPU fallback could still return
-    plausible numbers -- but it needs no extra dependency and catches the common
-    case of a wholly broken CUDA setup, where the session would fail outright.
-    """
-    try:
-        import numpy as np
-        # Shape the input to what the SenseVoice graph expects (batch, 80 mel,
-        # frames) without running the full frontend: just prove the session
-        # executes under the requested providers.
-        out = session.run(None, {
-            "x": np.zeros((1, 80, 8), dtype=np.float32),
-            "x_length": np.array([8], dtype=np.int32),
-            "language": np.array([0], dtype=np.int32),
-            "text_norm": np.array([1], dtype=np.int32),
-        })
-        return len(out) > 0 and out[0] is not None
-    except Exception as exc:  # noqa: BLE001
-        logger.debug("sensevoice: GPU functional check failed: %s", exc)
-        return False
-
-
-def _cuda_usable(ort, providers: list[str]) -> bool:
-    """Probe whether CUDAExecutionProvider really executes kernels.
-
-    Do NOT trust ``get_providers()``: ORT lists CUDAExecutionProvider as active
-    even when cuDNN/cuBLAS are missing, falling back per-node to CPU, so a
-    session can "succeed" while actually running on CPU. This builds a tiny
-    MatMul ONNX model and runs it with CUDA **alone** (no CPU fallback); if CUDA
-    is unusable the session fails outright. A correct result means CUDA kernels
-    really ran.
-
-    Returns True/False, or None when the ``onnx`` package is unavailable to
-    build the probe (caller should fall back to a functional check).
-    """
-    import numpy as np
-    try:
-        try:
-            import onnx  # type: ignore
-        except Exception:  # noqa: BLE001
-            # Without the `onnx` package we cannot build a probe model cheaply.
-            return None
-        # ORT *silently drops* a provider that is not in this build (it only
-        # warns), so a session built with ["CUDAExecutionProvider"] on a
-        # CPU-only ORT runs on CPU and the probe would wrongly report True.
-        # Confirm CUDA is offered AND that it survived into the session.
-        available = list(ort.get_available_providers())
-        if "CUDAExecutionProvider" not in available:
-            return False
-        node = onnx.helper.make_node("MatMul", ["a", "b"], ["c"])
-        graph = onnx.helper.make_graph(
-            [node], "cuda-probe",
-            [onnx.helper.make_tensor_value_info("a", onnx.TensorProto.FLOAT, [16, 16]),
-             onnx.helper.make_tensor_value_info("b", onnx.TensorProto.FLOAT, [16, 16])],
-            [onnx.helper.make_tensor_value_info("c", onnx.TensorProto.FLOAT, [16, 16])])
-        model = onnx.helper.make_model(graph,
-                                      opset_imports=[onnx.helper.make_opsetid("", 17)])
-        # ORT 1.22 supports IR <= 10; newer `onnx` defaults to 14 and the
-        # session would be rejected before the provider ever matters.
-        model.ir_version = 8
-        _preload_dlls()
-        so = ort.SessionOptions()
-        so.log_severity_level = 4
-        # Well-conditioned inputs (structured, not high-dynamic-range random)
-        # so float32 rounding does not cause false negatives.
-        a = np.tile(np.arange(1, 17, dtype=np.float32), (16, 1))
-        b = np.eye(16, dtype=np.float32)
-        # CUDA ONLY: no CPU fallback, so a missing DLL fails instead of
-        # silently producing CPU results that look correct.
-        sess = ort.InferenceSession(model.SerializeToString(),
-                                   sess_options=so,
-                                   providers=["CUDAExecutionProvider"])
-        # Belt and braces: ORT may drop CUDA from the session even when it is
-        # "available" (e.g. a broken provider DLL), so require it in the live
-        # session's provider list before trusting the numeric result.
-        if "CUDAExecutionProvider" not in sess.get_providers():
-            return False
-        out = sess.run(None, {"a": a, "b": b})[0]
-        return bool(np.allclose(out, a @ b, rtol=1e-4, atol=1e-3))
-    except Exception as exc:  # noqa: BLE001 - probe failure == not usable
-        logger.debug("sensevoice: CUDA usability probe failed: %s", exc)
-        return False
 
 
 class SileroVAD:
@@ -857,7 +625,7 @@ class SileroVAD:
 
     name = "silero"
 
-    def __init__(self, model_path: Path, *, threads: int = 1, providers: str = "auto"):
+    def __init__(self, model_path: Path, *, threads: int = 1, providers: str = "cpu"):
         import numpy as np
         import onnxruntime as ort
 
@@ -1124,7 +892,7 @@ class _OnnxBackend:
     name = "onnx"
 
     def __init__(self, model_path: Path, tokens_path: Path, *, threads: int = DEFAULT_THREADS,
-                 use_itn: bool = True, vad_filter=None, providers: str = "auto"):
+                 use_itn: bool = True, vad_filter=None, providers: str = "cpu"):
         import onnxruntime as ort
         opts = ort.SessionOptions()
         # Utterances are short and arrive serially; a wide pool both steals cores
@@ -1269,7 +1037,7 @@ class SenseVoiceEmotion:
     def __init__(self, model_dir: Optional[Path] = None, *, enabled: bool = True,
                  ffmpeg: Optional[str] = None, engine: str = "onnx",
                  threads: int = DEFAULT_THREADS, use_itn: bool = True,
-                 providers: str = "auto",
+                 providers: str = "cpu",
                  vad_enabled: bool = True, vad_model_path: Optional[str] = None,
                  vad_threshold: float = 0.5, vad_neg_threshold: Optional[float] = None,
                  vad_min_speech_ms: int = 100, vad_min_silence_ms: int = 300,
@@ -1285,10 +1053,10 @@ class SenseVoiceEmotion:
         self._engine = (engine or "onnx").strip().lower()
         self._threads = max(1, int(threads))
         self._use_itn = bool(use_itn)
-        self._providers = (providers or "auto").strip().lower()
-        if self._providers not in _VALID_PROVIDERS:
-            logger.warning("sensevoice: unknown providers %r; using auto", providers)
-            self._providers = "auto"
+        self._providers = (providers or "cpu").strip().lower()
+        if self._providers not in ("cpu", "auto", "gpu"):
+            logger.warning("sensevoice: unknown providers %r; using cpu", providers)
+            self._providers = "cpu"
         # -- VAD (see SileroVAD) ------------------------------------------
         # The filter trims silence before the recogniser sees it. It is
         # fail-open: a missing/broken model falls back to _looks_like_speech, so

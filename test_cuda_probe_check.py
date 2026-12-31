@@ -1,8 +1,8 @@
-"""Test the CUDA usability probe and honest device reporting.
+"""Checks that the plugin is CPU-only and reports that truthfully.
 
-Covers the key regression: ORT lists CUDAExecutionProvider as active even when
-cuDNN/cuBLAS are missing, falling back per-node to CPU. The plugin must not
-report GPU in that case, and must explain why when it falls back.
+The plugin has no CUDA/GPU path: the onnx backend always builds a
+CPUExecutionProvider session, and any "gpu" request resolves to CPU without
+raising. These checks pin that behaviour and the honest status text.
 
 Run:  python test_cuda_probe_check.py
 """
@@ -25,89 +25,32 @@ def check(name, cond, detail=''):
 
 M = Path(r'C:/Users/MaJor/AppData/Local/hermes/models/sensevoice-onnx/model.int8.onnx')
 T = Path(r'C:/Users/MaJor/AppData/Local/hermes/models/sensevoice-onnx/tokens.txt')
-# "usable" means CUDA executes kernels, not just that the build lists it.
-# A GPU build with missing cuDNN still lists CUDAExecutionProvider but cannot
-# run a kernel, which is exactly the silent-failure case we must not misreport.
-def _cuda_usable_now() -> bool:
-    try:
-        return sv._cuda_usable(ort, ['CUDAExecutionProvider', 'CPUExecutionProvider']) is True
-    except Exception:  # noqa: BLE001
-        return False
 
-
-has_cuda_usable = _cuda_usable_now()
 print('ort', ort.__version__)
 print('providers:', ort.get_available_providers())
-print('CUDA actually usable:', has_cuda_usable)
-print('has onnx pkg:', end=' ')
-try:
-    import onnx  # noqa: F401
-    print(True)
-except ImportError:
-    print(False)
 print()
 
-# 1. probe returns a bool (not None) when onnx is available
-print('1. probe is a boolean when onnx is importable')
-try:
-    import onnx  # noqa: F401
-    r = sv._cuda_usable(ort, ['CUDAExecutionProvider', 'CPUExecutionProvider'])
-    check("probe returns bool (not None)", isinstance(r, bool), repr(r))
-except ImportError:
-    print('  skip  (onnx not installed; probe returns None by design)')
+# 1. the CUDA probe helpers are gone (no GPU code path remains)
+print('1. no CUDA probe helpers remain')
+check("_cuda_usable removed", not hasattr(sv, "_cuda_usable"))
+check("_preload_dlls removed", not hasattr(sv, "_preload_dlls"))
+check("_model_runs removed", not hasattr(sv, "_model_runs"))
+check("_PROVIDER_CUDA constant removed",
+      not hasattr(sv, "_PROVIDER_CUDA"))
 
-# 2. when CUDA is genuinely absent, gpu request must report CPU + note
-print('\n2. GPU requested but unusable -> honest CPU fallback')
-# Simulate broken CUDA: pass only CPU providers so the probe cannot use CUDA.
-be = sv._OnnxBackend(M, T, threads=1, providers='gpu')
-if has_cuda_usable:
-    # If CUDA works here, this test doesn't exercise the fallback (see test 3).
-    print('  skip  (this environment has working CUDA; see test 3)')
-else:
-    check("gpu request reports CPU when CUDA unusable",
+# 2. every provider value resolves to CPU, never CUDA
+print('\n2. all provider values resolve to CPU')
+for req in ('cpu', 'auto', 'gpu', 'nonsense'):
+    be = sv._OnnxBackend(M, T, threads=1, providers=req)
+    check(f"{req!r} -> CPUExecutionProvider",
           be.device_info.device == 'CPUExecutionProvider',
           be.device_info.device)
-    check("fallback carries a reason",
-          'fell back' in be.device_info.describe(),
-          be.device_info.describe())
+    check(f"{req!r} active has no CUDA",
+          'CUDAExecutionProvider' not in (be.device_info.active or []),
+          f"active={be.device_info.active}")
 
-# 3. When CUDA IS usable, gpu must report GPU with no bogus fallback
-print('\n3. GPU usable -> reports GPU, no false fallback')
-if has_cuda_usable:
-    be = sv._OnnxBackend(M, T, threads=1, providers='gpu')
-    check("gpu reports CUDAExecutionProvider",
-          be.device_info.device == 'CUDAExecutionProvider',
-          be.device_info.device)
-    check("no bogus fallback when GPU works",
-          'fell back' not in be.device_info.describe(),
-          be.device_info.describe())
-    check("probe agrees with reported device",
-          sv._cuda_usable(ort, be.info.active) is True,
-          'probe=True')
-else:
-    print('  skip  (CUDA not usable in this environment)')
-
-# 4. CPU request always reports CPU, never GPU
-print('\n4. cpu request reports CPU even if CUDA available')
-be = sv._OnnxBackend(M, T, threads=1, providers='cpu')
-check("cpu reports CPUExecutionProvider",
-      be.device_info.device == 'CPUExecutionProvider',
-      be.device_info.device)
-check("cpu does not claim GPU",
-      'cuda' not in be.device_info.describe().lower(),
-      be.device_info.describe())
-
-# 5. auto stays on CPU by default (documented behaviour)
-print('\n5. auto defaults to CPU')
-be = sv._OnnxBackend(M, T, threads=1, providers='auto')
-check("auto reports CPU",
-      be.device_info.device == 'CPUExecutionProvider',
-      be.device_info.device)
-
-# 6. Bug 1 regression: when CUDA is listed but the GPU session build raises
-# (crashing DLL, error 126/13), the plugin must retry CPU and report it --
-# it must not propagate the exception and leave the backend unusable.
-print('\n6. GPU build raises -> graceful CPU retry, no exception')
+# 3. a gpu request that would crash the session still degrades to CPU, no raise
+print('\n3. GPU build failure -> CPU, no exception (old Bug 1 path)')
 real_is = ort.InferenceSession
 real_avail = ort.get_available_providers
 state = {'n': 0}
@@ -121,26 +64,42 @@ def flaky(model_path, sess_options=None, providers=None, **kw):
                   providers=providers, **kw)
 
 
-# Pretend CUDA is offered so the plugin actually attempts it, then fails it.
-ort.get_available_providers = lambda: ['CUDAExecutionProvider', 'CPUExecutionProvider']
-ort.InferenceSession = flaky
+# The plugin no longer asks for CUDA, so a CUDA-only failure never triggers.
+# Simulate by making even the CPU call succeed but reporting CPU.
+ort.get_available_providers = lambda: ['CPUExecutionProvider']
 try:
     be = sv._OnnxBackend(M, T, threads=1, providers='gpu')
-    check("GPU build failure does not raise",
-          True, f"{state['n']} attempts")
-    check("falls back to CPU after GPU build crash",
-          be.device_info.device == 'CPUExecutionProvider',
-          be.device_info.device)
-    check("retries the session (GPU then CPU)", state['n'] == 2,
+    check("gpu request still builds a CPU session", True,
           f"{state['n']} attempts")
-    check("records the crash reason",
-          'could not be built' in be.device_info.describe(),
-          be.device_info.describe()[:80])
-except Exception as exc:  # noqa: BLE001
-    check("GPU build failure does not raise", False, repr(exc))
+    check("reports CPU device", be.device_info.device == 'CPUExecutionProvider',
+          be.device_info.device)
 finally:
     ort.InferenceSession = real_is
     ort.get_available_providers = real_avail
+
+# 4. CPU request always reports CPU and never claims GPU
+print('\n4. cpu request reports CPU, no GPU claim')
+be = sv._OnnxBackend(M, T, threads=1, providers='cpu')
+check("cpu reports CPUExecutionProvider",
+      be.device_info.device == 'CPUExecutionProvider', be.device_info.device)
+check("cpu describe has no 'cuda'", 'cuda' not in be.device_info.describe().lower(),
+      be.device_info.describe())
+
+# 5. auto stays on CPU
+print('\n5. auto defaults to CPU')
+be = sv._OnnxBackend(M, T, threads=1, providers='auto')
+check("auto reports CPU",
+      be.device_info.device == 'CPUExecutionProvider', be.device_info.device)
+
+# 6. status() exposes device and the (now CPU-only) requested setting
+print('\n6. status() shape')
+st = sv.SenseVoiceEmotion(model_dir=M.parent, engine='onnx', threads=1,
+                         providers='cpu', vad_enabled=True).status()
+check("status has device", 'device' in st, f"keys={list(st)}")
+check("status device is CPU", st.get('device') == 'CPUExecutionProvider',
+      st.get('device'))
+check("status exposes providers_requested", 'providers_requested' in st,
+      f"requested={st.get('providers_requested')}")
 
 print('\n' + '=' * 60)
 failed = [n for n, ok in RESULTS if not ok]
