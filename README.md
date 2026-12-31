@@ -363,6 +363,8 @@ and `voice_emotion_state` (read the pending affect).
 | `sensevoice_engine` | `onnx` | `onnx` (no deps, reports intensity) or `sherpa` (needs `sherpa-onnx`, label only) |
 | `sensevoice_threads` | `2` | Decoding threads; 2 measured fastest on this i7-12700K |
 | `sensevoice_providers` | `cpu` | Compatibility/wiring value only — the `onnx` engine is CPU-only and always reports `CPUExecutionProvider`. `gpu` is not honoured (no GPU path) and does not fail. |
+| `stt_device` | `cpu` | `cpu` uses the local int8 ONNX session. `gpu` (alias `audiocpp`) posts audio to a running audio.cpp server for GPU transcription — requires `audiocpp_url` and a live server. |
+| `audiocpp_url` | — | Base URL of the audio.cpp transcription server (e.g. `http://127.0.0.1:18160`). Only used when `stt_device` is `gpu`/`audiocpp`. |
 | `vad_enabled` | `true` | Silero VAD trims silence and gates out non-speech before recognition |
 | `vad_model_path` | auto | Override the Silero ONNX model (auto: `<sensevoice_model_dir>/../silero/silero_vad.onnx`, then `$HERMES_HOME/models/silero/silero_vad.onnx`) |
 | `vad_threshold` | `0.5` | Speech probability that opens a segment |
@@ -415,20 +417,59 @@ compatible with this frontend.
 
 ### Execution device
 
-The `onnx` engine runs on the **CPU** (`CPUExecutionProvider`) and there is no
-GPU path. The int8 export is latency-bound — CUDA buys essentially nothing on
-the utterances this handles — so `sensevoice_providers` is kept only as a
-wiring/compatibility value and always resolves to the CPU provider; a `gpu`
-request does not fail, it simply is not honoured and `/status` reports
-`CPUExecutionProvider`. The plugin never claims a device that is not running
-the inference.
+The local `onnx` engine runs on the **CPU** (`CPUExecutionProvider`). The int8
+export is latency-bound — CUDA buys essentially nothing on the utterances this
+handles — so `sensevoice_providers` is kept only as a wiring/compatibility value
+and always resolves to the CPU provider; a `gpu` request does not fail, it
+simply is not honoured and `/status` reports `CPUExecutionProvider`. The plugin
+never claims a device that is not running the inference.
+
+**GPU transcription via audio.cpp.** For GPU acceleration the plugin can post
+audio to an **audio.cpp** server running the official SenseVoice Q8 GGUF on
+Vulkan (or CUDA). This is a separate process you run yourself:
+
+```bash
+# one-time: download the official GGUF (self-contained, embeds its spec)
+hf download FunAudioLLM/SenseVoiceSmall-GGUF-audiocpp \
+   sensevoice-small-q8-audiocpp-v1.gguf --local-dir <dir>
+
+# run the server (Vulkan backend; needs the Vulkan SDK runtime)
+audiocpp_server --config server.json --backend vulkan
+# server.json: {"models":[{"id":"sense_asr","family":"sense_asr",
+#   "path":"<dir>/sensevoice-small-q8-audiocpp-v1.gguf","task":"asr","mode":"offline"}],
+#   "port":18160,"backend":"vulkan","ui":false}
+```
+
+Then point the plugin at it:
+
+```bash
+hermes config set plugins.entries.zonos3-tts.settings.stt_device gpu
+hermes config set plugins.entries.zonos3-tts.settings.audiocpp_url http://127.0.0.1:18160
+```
+
+Measured on this host (RTX 4090, Vulkan): **~0.65 s warm** for a 7.5 s clip
+(RTF ≈ 0.09–0.15), encoder and Silero VAD both on GPU. The one-shot
+`audiocpp_cli` reloads the model per call (~13 s) and is not what this uses —
+the server stays resident.
+
+Two honest trade-offs:
+
+- **No emotion/intensity.** The endpoint returns clean text without the
+  `<|...|>` control tokens, so `emotion` is `neutral` and `intensity` is
+  `None` on this path (same envelope sherpa uses). Keep `stt_device: cpu` if
+  you want the affect pipeline; the CPU ONNX path is the only one that reports
+  posteriors.
+- **The server is yours to run.** The plugin posts to `audiocpp_url`; if the
+  server is down, transcription reports the connection error instead of
+  silently falling back to CPU.
 
 `/status` reports `device` (the ORT provider actually in use — always
 `CPUExecutionProvider` for `engine=onnx`), `providers_requested` (the configured
-value) and `device_describe` (a one-line summary). With `engine=sherpa` the
-setting likewise has no effect — sherpa-onnx is a C++ runtime with no provider
-switch — and the plugin logs a warning rather than letting you believe it
-applied.
+value), `device_describe` (a one-line summary), plus `backend` (`onnx` or
+`audiocpp`) and `audiocpp_endpoint` when the GPU path is configured. With
+`engine=sherpa` the provider setting likewise has no effect — sherpa-onnx is a
+C++ runtime with no provider switch — and the plugin logs a warning rather than
+letting you believe it applied.
 
 ### Emotion: what SenseVoice actually gives you
 

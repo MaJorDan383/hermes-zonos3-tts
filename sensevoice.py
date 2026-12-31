@@ -62,11 +62,13 @@ Out-of-range values crash inside the graph's Gather (e.g. 16).
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shutil
 import subprocess
 import tempfile
+import urllib.request
 import threading
 import time
 import wave
@@ -982,6 +984,100 @@ class _OnnxBackend:
         return parsed
 
 
+class _AudioCppBackend:
+    """SenseVoice running in an audio.cpp server process (Vulkan/CUDA, "gpu").
+
+    Deliberately NOT a free-standing engine choice: it is the remote endpoint
+    path used when ``stt_device=gpu``. audio.cpp's official SenseVoice runtime
+    (Vulkan on the 4090: encoder and Silero VAD both on GPU) transcribes a 7.5 s
+    clip in ~0.65 s warm, vs ~700 ms here. It reports the transcript but NOT the
+    CTC posteriors, so ``intensity`` is ``None`` — same as sherpa, so downstream
+    code already treats that as "no dial" rather than a calibration.
+
+    The audio is sent as a WAV multipart body to the server's OpenAI-compatible
+    ``/v1/audio/transcriptions`` endpoint and the JSON ``text`` is parsed. Any
+    transport error surfaces as ``EmotionResult(error=...)`` so the caller keeps
+    working; the host never silently substitutes a different engine.
+    """
+
+    def __init__(self, base_url: str, *, model: str = "sense_asr",
+                 language: Optional[int] = None, timeout: float = 120.0):
+        self.base_url = base_url.rstrip("/")
+        self.model = model
+        self._language = language
+        self.timeout = timeout
+        self._lock = threading.Lock()
+        self.last_error: Optional[str] = None
+
+    @property
+    def device_info(self) -> BackendInfo:
+        # The real device lives in the audio.cpp process, not here. Report what
+        # the plugin asked for; the caller can read the endpoint for the GPU name.
+        return BackendInfo(requested="gpu",
+                           device="Vulkan/CUDA (audio.cpp server)",
+                           backend="audiocpp")
+
+    def _build_wav(self, path: Path) -> bytes:
+        # audio.cpp converts to 16 kHz mono internally, so pass the original file
+        # through unchanged rather than re-encoding (avoids a double resample).
+        return Path(path).read_bytes()
+
+    def recognise(self, path: Path, *, language: int = 0,
+                 text_norm: bool = True, ffmpeg: Optional[str] = None,
+                 skip_gate: bool = False) -> EmotionResult:
+        url = f"{self.base_url}/v1/audio/transcriptions"
+        wav = self._build_wav(Path(path))
+        boundary = "----zonos3audiocpp" + str(time.time_ns())
+        body = b"".join([
+            (f"--{boundary}\r\nContent-Disposition: form-data; "
+             f"name=\"model\"\r\n\r\n{self.model}\r\n").encode(),
+            (f"--{boundary}\r\nContent-Disposition: form-data; "
+             f"name=\"language\"\r\n\r\n"
+             f"{_language_code(language) if language else 'auto'}\r\n").encode(),
+            (f"--{boundary}\r\nContent-Disposition: form-data; "
+             f"name=\"file\"; filename=\"audio.wav\"\r\n"
+             f"Content-Type: audio/wav\r\n\r\n").encode(),
+            wav,
+            f"\r\n--{boundary}--\r\n".encode(),
+        ])
+        headers = {"Content-Type": f"multipart/form-data; boundary={boundary}"}
+        try:
+            req = urllib.request.Request(url, data=body, headers=headers,
+                                        method="POST")
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                payload = json.loads(resp.read().decode("utf-8", "replace"))
+            text = (payload.get("text") or "").strip()
+            if not text:
+                # Empty transcript is silence, not an error — same envelope the
+                # local backends use for a no-speech clip.
+                return EmotionResult(no_speech=True)
+            # audio.cpp emits <|...|> control/emotion tokens; keep the words.
+            parsed = _result_from_tokens(_strip_control_tokens(text),
+                                         intensity=None)
+            parsed.raw_tokens = [text]
+            return parsed
+        except Exception as exc:  # noqa: BLE001 - never break the turn
+            self.last_error = str(exc)
+            logger.warning("sensevoice: audio.cpp endpoint failed: %s", exc)
+            return EmotionResult(error=str(exc))
+
+
+def _strip_control_tokens(text: str) -> str:
+    """Remove <|...|> control/emotion tokens, keeping spoken text."""
+    import re
+    return re.sub(r"<\|[^|]*\|>", "", text).strip()
+
+
+def _language_code(language: int) -> str:
+    """SenseVoice language id -> a BCP-47 tag the endpoint understands."""
+    code = {0: "auto", 1: "zh", 2: "en", 3: "yue", 4: "ja", 5: "ko",
+            6: "pt", 7: "ru", 8: "es", 9: "it", 10: "fr", 11: "de",
+            12: "nl", 13: "pl", 14: "tr", 15: "ar", 16: "hi", 17: "vi",
+            18: "th", 19: "id", 20: "ms", 21: "fa", 22: "no_speech"}.get(
+                int(language), "auto")
+    return "nospeech" if code == "no_speech" else code
+
+
 def _row_softmax(logits, token_id: int) -> list[float]:
     """Probability of *token_id* at each frame where it was the argmax, desc.
 
@@ -1041,7 +1137,8 @@ class SenseVoiceEmotion:
                  vad_enabled: bool = True, vad_model_path: Optional[str] = None,
                  vad_threshold: float = 0.5, vad_neg_threshold: Optional[float] = None,
                  vad_min_speech_ms: int = 100, vad_min_silence_ms: int = 300,
-                 vad_speech_pad_ms: int = 100):
+                 vad_speech_pad_ms: int = 100,
+                 audiocpp_base_url: Optional[str] = None):
         if model_dir:
             self.model_dir = Path(model_dir)
         elif os.environ.get("SENSEVOICE_ONNX_DIR"):
@@ -1073,6 +1170,9 @@ class SenseVoiceEmotion:
         self._vad_error = ""
         self._vad_lock = threading.Lock()
         self._backend = None
+        # Remote audio.cpp server (gpu). When set, recognise() posts audio to it
+        # instead of running the local int8 ONNX session.
+        self._audiocpp_base_url = (audiocpp_base_url or "").strip().rstrip("/") or None
 
         # True once a successful warm decode has run (distinguishes "session
         # built" from "kernels warmed"; only the latter makes the next real call
@@ -1132,6 +1232,11 @@ class SenseVoiceEmotion:
         """Cheap presence check: no network, no session creation."""
         if not self.enabled:
             return False
+        # The remote GPU path is always "available" as a target; the server's
+        # real readiness is probed on first use (and reported as an error if it
+        # is down) rather than here, so this stays a cheap local check.
+        if self._audiocpp_base_url:
+            return True
         module = "sherpa_onnx" if self.engine == "sherpa" else "onnxruntime"
         try:
             __import__(module)
@@ -1152,6 +1257,14 @@ class SenseVoiceEmotion:
             info = getattr(backend, "info", None)
             if info is not None:
                 return info
+            info = getattr(backend, "device_info", None)
+            if info is not None:
+                return info
+        if self._audiocpp_base_url:
+            # Remote GPU path: the device lives in the audio.cpp process. Report
+            # the requested target; status() shows the endpoint for the truth.
+            return BackendInfo(requested="gpu", device="Vulkan/CUDA (audio.cpp)",
+                               backend="audiocpp")
         return BackendInfo(requested=self._providers, device=_PROVIDER_CPU,
                            backend=self.engine)
 
@@ -1160,6 +1273,12 @@ class SenseVoiceEmotion:
             return self._backend
         with self._lock:
             if self._backend is not None:
+                return self._backend
+            # Remote audio.cpp server (gpu) takes precedence when configured; it
+            # runs SenseVoice in an external process on the requested GPU.
+            if self._audiocpp_base_url:
+                self._backend = _AudioCppBackend(self._audiocpp_base_url,
+                                                 model="sense_asr")
                 return self._backend
             name = self.engine
             cls = _BACKENDS.get(name)
@@ -1306,6 +1425,11 @@ class SenseVoiceEmotion:
                 time.sleep(delay)
             if not self.is_available():
                 return
+            # Remote GPU backend: nothing to warm locally — the audio.cpp server
+            # already runs its own VAD and the session is server-resident. Skip
+            # building an unused local ORT session and Silero VAD here.
+            if self._audiocpp_base_url:
+                return
             # One load at a time: a second preload racing the first would build a
             # second ORT session, and the loser's object is leaked.
             with self._preload_lock:
@@ -1391,6 +1515,8 @@ class SenseVoiceEmotion:
                 "itn": self._use_itn,
                 "device": info.device, "providers_requested": info.requested,
                 "device_describe": info.describe(),
+                "backend": info.backend,
+                "audiocpp_endpoint": self._audiocpp_base_url,
                 "last_error": self.last_error,
                 "vad": {"enabled": self.vad_enabled,
                         "available": self.vad_available(),
@@ -1530,6 +1656,8 @@ def make_stt_provider(detector: SenseVoiceEmotion, *, on_result=None,
             return {"loaded": self._det.is_loaded(),
                     "engine": self._det.engine,
                     "available": self._det.is_available(),
+                    "backend": self._det.device_info().backend,
+                    "audiocpp_endpoint": self._det._audiocpp_base_url,
                     "vad": self._det.status().get("vad", {})}
 
         def transcribe(self, file_path: str, *, model: Optional[str] = None,

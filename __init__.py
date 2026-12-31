@@ -3377,15 +3377,19 @@ def register(ctx) -> None:  # noqa: ANN001 - host-provided plugin context
         try:
             configured_dir = str(_setting(ctx, "sensevoice_model_dir", "")
                                  or os.environ.get("SENSEVOICE_ONNX_DIR", "") or "")
+            _stt_device = str(_setting(ctx, "stt_device", "cpu") or "cpu").strip().lower()
+            _audiocpp_url = (str(_setting(ctx, "audiocpp_url", "") or "").strip().rstrip("/")
+                             or None)
+            # stt_device=cpu (default) uses the local int8 ONNX session (GPU buys
+            # nothing on utterances this size). stt_device=gpu (alias
+            # "audiocpp") posts to a running audio.cpp server (Vulkan/CUDA).
+            _ac_url = _audiocpp_url if _stt_device in ("gpu", "audiocpp") else None
             detector = SenseVoiceEmotion(
                 Path(configured_dir) if configured_dir else None,
                 enabled=_bool_setting(ctx, "emotion_stt", True),
                 engine=str(_setting(ctx, "sensevoice_engine", "onnx") or "onnx"),
                 threads=int(_setting(ctx, "sensevoice_threads", 2) or 2),
-                                # The onnx engine is CPU-only; the setting is kept for wiring
-                                # stability but always resolves to the CPU provider (there is no
-                                # GPU path). status()["device"] reports the truth.
-                                providers=str(_setting(ctx, "sensevoice_providers", "cpu") or "cpu"),
+                providers=str(_setting(ctx, "sensevoice_providers", "cpu") or "cpu"),
                 # Silero VAD filter: trims silence before recognition and gates
                 # out clips with no speech. On by default; any failure falls back
                 # to the built-in heuristic so it can never stop transcription.
@@ -3395,6 +3399,7 @@ def register(ctx) -> None:  # noqa: ANN001 - host-provided plugin context
                 vad_min_speech_ms=int(_setting(ctx, "vad_min_speech_ms", 100) or 0),
                 vad_min_silence_ms=int(_setting(ctx, "vad_min_silence_ms", 300) or 0),
                 vad_speech_pad_ms=int(_setting(ctx, "vad_speech_pad_ms", 100) or 0),
+                audiocpp_base_url=_ac_url,
             )
             # Preload the recogniser now, in the background. Nothing on the
             # relay's `/voice/transcribe` path warms a plugin STT provider — the
