@@ -1043,7 +1043,10 @@ class _AudioCppBackend:
     Deliberately NOT a free-standing engine choice: it is the remote endpoint
     path used when ``stt_device=gpu``. audio.cpp's official SenseVoice runtime
     (Vulkan on the 4090: encoder and Silero VAD both on GPU) transcribes a 7.5 s
-    clip in ~0.65 s warm, vs ~700 ms here. It reports the transcript but NOT the
+    clip in ~0.25-0.35 s warm, vs ~0.55 s on the local CPU backend. Requests use
+    ``audio_chunk_mode=none`` (whole clip as one window) -- the default ``auto``
+    runs the bundled Silero VAD over the audio first, which measured ~1.6x
+    slower on short clips for identical text; ITN stays on (docs default). It reports the transcript but NOT the
     CTC posteriors, so ``intensity`` is ``None`` — same as sherpa, so downstream
     code already treats that as "no dial" rather than a calibration.
 
@@ -1151,6 +1154,14 @@ class _AudioCppBackend:
             (f"--{boundary}\r\nContent-Disposition: form-data; "
              f"name=\"language\"\r\n\r\n"
              f"{_language_code(language) if language else 'auto'}\r\n").encode(),
+            # Decode the whole clip as one window. The default `auto` runs the
+            # bundled Silero VAD over the audio first, which measured ~1.6x
+            # slower on short clips and ~10% slower on 22 s ones for identical
+            # text; `none` skips the VAD pass. ITN stays on (docs default,
+            # no measurable cost) and keep_tags stays off — tags are stripped
+            # client-side below.
+            (f"--{boundary}\r\nContent-Disposition: form-data; "
+             f"name=\"audio_chunk_mode\"\r\n\r\nnone\r\n").encode(),
             (f"--{boundary}\r\nContent-Disposition: form-data; "
              f"name=\"file\"; filename=\"audio.wav\"\r\n"
              f"Content-Type: audio/wav\r\n\r\n").encode(),

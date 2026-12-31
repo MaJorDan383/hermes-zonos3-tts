@@ -436,8 +436,12 @@ hf download FunAudioLLM/SenseVoiceSmall-GGUF-audiocpp \
 # run the server (Vulkan backend; needs the Vulkan SDK runtime)
 audiocpp_server --config server.json --backend vulkan
 # server.json: {"models":[{"id":"sense_asr","family":"sense_asr",
-#   "path":"<dir>/sensevoice-small-q8-audiocpp-v1.gguf","task":"asr","mode":"offline"}],
-#   "port":18160,"backend":"vulkan","ui":false}
+#   "path":"<dir>/sensevoice-small-q8-audiocpp-v1.gguf","task":"asr",
+#   "mode":"offline","session_options":{"weight_type":"native",
+#   "encoder_graph_arena_mb":1024}}],
+#   "port":18160,"backend":"vulkan","ui":false,"threads":4}
+# (`threads`, `weight_type` and `encoder_graph_arena_mb` are the documented
+# defaults for this model — set explicitly so the config is self-describing.)
 ```
 
 Then point the plugin at it:
@@ -447,10 +451,19 @@ hermes config set plugins.entries.zonos3-tts.settings.stt_device gpu
 hermes config set plugins.entries.zonos3-tts.settings.audiocpp_url http://127.0.0.1:18160
 ```
 
-Measured on this host (RTX 4090, Vulkan): **~0.65 s warm** for a 7.5 s clip
-(RTF ≈ 0.09–0.15), encoder and Silero VAD both on GPU. The one-shot
-`audiocpp_cli` reloads the model per call (~13 s) and is not what this uses —
-the server stays resident.
+Measured on this host (RTX 4090, Vulkan, `audio_chunk_mode=none`): **~0.25–0.35 s
+warm** for a 7.5 s clip (RTF ≈ 0.04–0.06) and ~0.7 s for a 22 s clip (RTF ≈ 0.03),
+vs ~0.55 s / ~1.8 s on the local CPU backend. The server-side knobs were all
+benchmarked against the documented defaults (`threads=4`, `weight_type=native`,
+`encoder_graph_arena_mb=1024`) — none of the documented alternates (threads
+1/2/8, `q8_0` weight type, arena 256/4096) beat them consistently; the VAD pass
+is what costs time, so `none` (single window) is what the plugin sends. The
+one-shot `audiocpp_cli` reloads the model per call (~13 s) and is not what this
+uses — the server stays resident. If the endpoint is down, the backend
+autostarts the server from `$HERMES_HOME/models/audio_cpp_vulkan/` (see the
+`audiocpp_server_exe` / `audiocpp_server_config` settings) and waits for
+`/health`; an explicit `audiocpp_url` still works against a server you run
+yourself.
 
 Two honest trade-offs:
 
