@@ -109,7 +109,9 @@ function VoicePicker({ ctx, status }) {
   // ("default_de4d..."), so resolve the current label for display.
   const currentOption =
     options.find((o) => o.value === current) ||
-    options.find((o) => (o.label || "").toLowerCase().startsWith(String(current).toLowerCase()))
+    (current
+      ? options.find((o) => (o.label || "").toLowerCase().startsWith(String(current).toLowerCase()))
+      : undefined)
 
   const [pending, setPending] = useState("")
 

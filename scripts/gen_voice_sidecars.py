@@ -163,7 +163,8 @@ def _generate(
         except subprocess.TimeoutExpired:
             return False, f"{what}: timed out after 15 min"
         if proc.returncode != 0:
-            tail = proc.stderr.strip().splitlines()[-1] if proc.stderr else ""
+            lines = proc.stderr.strip().splitlines() if proc.stderr else []
+            tail = lines[-1] if lines else ""
             return False, f"{what}: exit {proc.returncode} ({tail})"
         return True, ""
 

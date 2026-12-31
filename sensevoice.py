@@ -1108,7 +1108,22 @@ class _AudioCppBackend:
         if cfg:
             cmd += ["--config", cfg]
         else:
+            # No config file: bind the port from the base URL and load the
+            # SenseVoice GGUF from beside the binary, so a bare start is
+            # still a working server rather than a model-less listener.
             cmd += ["--backend", "vulkan"]
+            try:
+                from urllib.parse import urlparse
+                port = urlparse(self.base_url).port
+            except Exception:  # noqa: BLE001
+                port = None
+            if port:
+                cmd += ["--port", str(port)]
+            ggufs = [p for p in Path(exe).parent.glob("*.gguf")
+                     if "sensevoice" in p.name.lower()]
+            if ggufs:
+                cmd += ["--model", str(sorted(ggufs)[0]), "--family", "sense_asr",
+                        "--task", "asr"]
         kwargs: dict[str, Any] = {}
         if os.name == "nt":
             kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -1336,6 +1351,12 @@ class SenseVoiceEmotion:
         deploy under $HERMES_HOME/models/audio_cpp_vulkan/."""
         exe, cfg = self._audiocpp_server_exe, self._audiocpp_server_config
         if exe:
+            if not cfg:
+                # A config sitting beside the binary is the natural pairing;
+                # without it ensure_server falls back to bare CLI flags.
+                beside = Path(exe).parent / "server.json"
+                if beside.is_file():
+                    cfg = str(beside)
             return exe, cfg
         default_dir = models_root() / "audio_cpp_vulkan"
         auto_exe = default_dir / "audiocpp_server.exe"
@@ -1454,10 +1475,15 @@ class SenseVoiceEmotion:
                     "sensevoice: providers=gpu has no effect with engine=sherpa "
                     "(sherpa-onnx has no CUDA provider switch); using CPU")
             try:
+                # _SherpaBackend has no provider switch (C++ runtime); only the
+                # onnx backend takes `providers`.
+                build_kwargs: dict[str, Any] = {
+                    "threads": self._threads, "use_itn": self._use_itn,
+                    "vad_filter": self._filter_samples}
+                if name == "onnx":
+                    build_kwargs["providers"] = self._providers
                 self._backend = cls(self.model_path, self.tokens_path,
-                                    threads=self._threads, use_itn=self._use_itn,
-                                    providers=self._providers,
-                                    vad_filter=self._filter_samples)
+                                    **build_kwargs)
             except Exception:
                 if name != "sherpa":
                     raise
