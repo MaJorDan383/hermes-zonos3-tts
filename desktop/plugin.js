@@ -247,6 +247,28 @@ function VoicePicker({ ctx, status }) {
   })
 }
 
+/** Unsloth-style toggle row: icon, bold label, On/Off capsule readout.
+ * `on` is whether this row is the current selection. */
+function ToggleRow({ icon, label, on, onSelect, title }) {
+  return jsx(DropdownMenuItem, {
+    title: title || label,
+    onSelect,
+    children: [
+      jsx(Codicon, { name: icon, className: 'mr-2 text-xs' }),
+      jsx('span', { className: 'font-medium', children: label }),
+      jsx('span', {
+        style: {
+          marginLeft: 8, padding: '0 6px', borderRadius: 999, fontSize: 11,
+          fontWeight: 600, color: on ? '#7ee787' : undefined,
+          background: on ? 'rgba(46,160,67,0.12)' : 'rgba(127,127,127,0.10)',
+          border: on ? '1px solid rgba(46,160,67,0.42)' : '1px solid rgba(127,127,127,0.25)'
+        },
+        children: on ? 'On' : 'Off'
+      })
+    ]
+  })
+}
+
 function ZonosChip({ ctx }) {
   const status = useQuery({
     queryKey: [ID, 'status'],
@@ -278,6 +300,30 @@ function ZonosChip({ ctx }) {
   const busy = state.ok && (state.tts === 'loading' || state.tts === 'starting'
     || state.tts === 'unloading')
   const current = state.ok ? state.unload_after : undefined
+
+  // Local web UIs, read from the live state so the links track the configured
+  // engine instead of a hardcoded port: the ZONOS3 server serves the Voice
+  // Studio at its endpoint, and the audio.cpp server serves the SenseVoice
+  // WebUI at its endpoint (present only with the audio.cpp STT backend).
+  const zonosUrl = state.ok ? (state.endpoint || '') : ''
+  const sttInfo = (state.ok && state.stt) || {}
+  const sttUrl = sttInfo.audiocpp_endpoint || ''
+  const webUiNote = !state.ok
+    ? 'Waiting for the agent half.'
+    : sttUrl
+      ? `Studio ${zonosUrl} · SenseVoice ${sttUrl}`
+      : zonosUrl
+        ? `Studio ${zonosUrl} — the SenseVoice WebUI needs the audio.cpp STT backend.`
+        : 'No web UI endpoint is configured.'
+
+  const openUrl = (url) => {
+    if (!url) return
+    const bridge = window.hermesDesktop
+    if (bridge && typeof bridge.openExternal === 'function') {
+      try { bridge.openExternal(url); return } catch { /* fall through */ }
+    }
+    try { window.open(url, '_blank', 'noopener') } catch { /* ignore */ }
+  }
 
   const save = (patch) => {
     ctx
@@ -367,6 +413,33 @@ function ZonosChip({ ctx }) {
           jsx('div', { className: MENU_LABEL, children: 'Voice' }),
           jsx(VoicePicker, { ctx, status: state }),
           jsx(DropdownMenuSeparator, {}),
+          jsx('div', { className: MENU_LABEL, children: 'Web UIs' }),
+          jsx(DropdownMenuItem, {
+            disabled: !zonosUrl,
+            title: zonosUrl || undefined,
+            onSelect: (e) => {
+              if (e && e.preventDefault) e.preventDefault()
+              openUrl(zonosUrl)
+            },
+            children: [
+              jsx(Codicon, { name: 'link-external', className: 'mr-2 text-xs' }),
+              'Open Zonos Voice Studio'
+            ]
+          }),
+          jsx(DropdownMenuItem, {
+            disabled: !sttUrl,
+            title: sttUrl || undefined,
+            onSelect: (e) => {
+              if (e && e.preventDefault) e.preventDefault()
+              openUrl(sttUrl)
+            },
+            children: [
+              jsx(Codicon, { name: 'link-external', className: 'mr-2 text-xs' }),
+              'Open SenseVoice Web UI'
+            ]
+          }),
+          jsx('div', { className: NOTE, children: webUiNote }),
+          jsx(DropdownMenuSeparator, {}),
           jsx('div', { className: MENU_LABEL, children: 'Versions' }),
           ...((versions.data && versions.data.items) || []).map((it) =>
             jsx('div', {
@@ -427,28 +500,20 @@ function ZonosChip({ ctx }) {
               : 'Waiting for the agent half'
           }),
           ...WINDOWS.map((w) =>
-            jsx(DropdownMenuItem, {
+            jsx(ToggleRow, {
               key: w.seconds,
-              onSelect: () => save({ unload_after_seconds: w.seconds }),
-              children: [
-                jsx(Codicon, {
-                  name: Number(current) === w.seconds ? 'check' : 'blank',
-                  className: 'mr-2 text-xs'
-                }),
-                `Keep loaded ${w.minutes} min`
-              ]
+              icon: Number(current) === w.seconds ? 'check' : 'blank',
+              label: `Keep loaded ${w.minutes} min`,
+              on: Number(current) === w.seconds,
+              onSelect: () => save({ unload_after_seconds: w.seconds })
             })
           ),
           jsx(DropdownMenuSeparator, {}),
-          jsx(DropdownMenuItem, {
-            onSelect: () => save({ unload_after_seconds: 60 }),
-            children: [
-              jsx(Codicon, {
-                name: Number(current) === 60 ? 'check' : 'blank',
-                className: 'mr-2 text-xs'
-              }),
-              'Keep loaded 1 min'
-            ]
+          jsx(ToggleRow, {
+            icon: Number(current) === 60 ? 'check' : 'blank',
+            label: 'Keep loaded 1 min',
+            on: Number(current) === 60,
+            onSelect: () => save({ unload_after_seconds: 60 })
           }),
           jsx('div', {
             className: NOTE,
