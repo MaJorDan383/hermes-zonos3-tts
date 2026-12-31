@@ -178,7 +178,11 @@ class AudioDucker:
                     vol.SetMasterVolume(target, None)
                     self._saved[key] = (s, current)
                     changed += 1
-                self._ducked = True
+                # Only claim "ducked" when something actually changed: with an
+                # empty _saved the poller would never re-enter duck() for an
+                # app that appears mid-speech, and the watchdog has nothing
+                # to restore.
+                self._ducked = bool(self._saved)
                 if changed:
                     self.duck_count += 1
                     logger.debug("audio ducked: %d session(s) to %d%%",

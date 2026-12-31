@@ -21,7 +21,23 @@ from pathlib import Path
 import numpy as np
 
 HOME = Path(os.environ["HERMES_HOME"])
-sys.path.insert(0, str(HOME / "hermes-agent"))
+# The agent package used to live at $HERMES_HOME/hermes-agent; the desktop app
+# now ships it inside the WindowsApps payload. Try both layouts.
+def _find_agent_root() -> Path | None:
+    cands = [HOME / "hermes-agent"]
+    cands += sorted(
+        Path(r"C:\Program Files\WindowsApps").glob(
+            "NousResearchInc.HermesAgent_*/app/resources/agent-payload/hermes-agent"))
+    for c in cands:
+        if (c / "agent" / "tts_provider.py").is_file():
+            return c
+    return None
+
+_agent_root = _find_agent_root()
+if _agent_root is None:
+    raise SystemExit("tests_regress: agent/tts_provider.py not found under "
+                     f"{HOME} or the WindowsApps payload")
+sys.path.insert(0, str(_agent_root))
 PLUGIN = Path(__file__).resolve().parent
 
 spec = importlib.util.spec_from_file_location("zreg", PLUGIN / "__init__.py")
@@ -95,7 +111,7 @@ prov = m.Zonos3TTS(sup, dynamic_range=m._DEFAULT_DYNAMIC_RANGE,
 sup.ensure_up()
 
 print("== voice resolution ==")
-for name in ("Savannah", "Imogen", "Wyatt"):
+for name in ("Savannah", "Imogen", "Morgana", "Willow"):
     check(f"resolve {name}", bool(sup.resolve_voice(name)))
 check("unknown voice -> None", sup.resolve_voice("NotARealVoice") is None)
 

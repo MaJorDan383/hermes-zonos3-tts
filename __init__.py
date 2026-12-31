@@ -777,7 +777,7 @@ def _trim_raw_pcm(pcm: bytes, rate: int, *, lead_ms: int = 40,
     trimmed = _trim_edges(samples, rate, lead_ms=lead_ms, tail_ms=tail_ms,
                           floor=floor)
     if trimmed is None or trimmed.size == 0:
-        return pcm, ref_db
+        return pcm, level
     if level_match and ref_db is not None:
         rms = float(np.sqrt((trimmed ** 2).mean()))
         if rms > 0:
@@ -785,7 +785,12 @@ def _trim_raw_pcm(pcm: bytes, rate: int, *, lead_ms: int = 40,
             if abs(gain) > 0.05:
                 trimmed = trimmed * (10 ** (gain / 20.0))
     clipped = np.clip(np.rint(trimmed), -32768, 32767).astype("<i2")
-    return clipped.tobytes(), ref_db
+    # Return the sentence's OWN level (measured before trimming, pad included —
+    # every sentence carries the same pad, so the comparison is fair), not the
+    # reference used for the gain: the caller keeps a running median of what was
+    # heard, and feeding it the previous median would collapse the window into
+    # repeated copies of one number.
+    return clipped.tobytes(), level
 
 
 def _merge_wav(parts: list[bytes]) -> bytes:
@@ -2898,7 +2903,8 @@ class Zonos3TTS(TTSProvider):
         loud just as the reply ends.
 
         So each part is edge-trimmed to a short natural margin and level-matched
-        to the loudest part before the splice. Single-part replies skip all of it
+        to the reply's median level before the splice. Single-part replies skip
+        all of it
         (nothing to match, and trimming would only risk clipping a deliberate
         leading pause).
         """

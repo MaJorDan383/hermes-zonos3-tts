@@ -33,11 +33,13 @@ Execution device
 ----------------
 The ``onnx`` backend always runs on the CPU (``CPUExecutionProvider``). The
 int8 export is latency-bound — GPU buys nothing on utterances this size and
-building a CUDA context costs seconds — so there is no GPU path in this plugin.
-If the requested device cannot be used the session reports the truth through
-:class:`BackendInfo.device`, so status and logs never claim a device that is not
-running the inference. (The ``onnxruntime`` build Hermes ships is CPU-only;
-``onnxruntime-gpu`` is not used anywhere.)
+building a CUDA context costs seconds — so it has no GPU path. The GPU route
+is the separate ``audiocpp`` backend (``stt_device=gpu``): SenseVoice in an
+audio.cpp server process on Vulkan/CUDA, reached over HTTP. If the requested
+device cannot be used the session reports the truth through
+:class:`BackendInfo.device`, so status and logs never claim a device that is
+not running the inference. (The ``onnxruntime`` build Hermes ships is
+CPU-only; ``onnxruntime-gpu`` is not used anywhere.)
 
 Why this needs no tokenizer
 --------------------------
@@ -193,8 +195,11 @@ DEFAULT_MODEL_DIR = models_root() / SENSEVOICE_SUBDIR
 TEXT_NORM_ON = 14
 
 # SenseVoice language ids for the `language` input. 0 is auto-detect, which is
-# what every caller gets unless it passes an explicit hint.
-_LANG_IDS = {"auto": 0, "zh": 1, "en": 2, "ja": 3, "ko": 4, "yue": 5}
+# what every caller gets unless it passes an explicit hint. The order is the
+# FunASR canonical one (zh, en, yue, ja, ko, ...) — `_language_code` below uses
+# the same numbering, extended to the full 23-entry list, so the two tables
+# cannot drift apart.
+_LANG_IDS = {"auto": 0, "zh": 1, "en": 2, "yue": 3, "ja": 4, "ko": 5}
 
 # Script gate for an explicit English hint. The language input alone is not a
 # guarantee: with ``language=en`` the CTC head still occasionally picks a CJK
@@ -360,6 +365,22 @@ def _mel_filterbank(n_mels: int = N_MELS, n_fft: int = N_FFT, sr: int = SR,
     return fb
 
 
+_MEL_FB_CACHE = None
+
+
+def _get_mel_filterbank():
+    """The mel filterbank, built once per process.
+
+    The matrix depends only on module constants (80 mels, 512-point FFT,
+    16 kHz), so rebuilding it on every utterance is pure waste — the build
+    loops over all 80 bands in Python.
+    """
+    global _MEL_FB_CACHE
+    if _MEL_FB_CACHE is None:
+        _MEL_FB_CACHE = _mel_filterbank()
+    return _MEL_FB_CACHE
+
+
 def _looks_like_speech(samples) -> bool:
     """True when *samples* carry something speech-shaped; False for silence/noise.
 
@@ -412,7 +433,7 @@ def _fbank(x):
         x = np.pad(x, (0, frame_len - len(x)))
     n_frames = 1 + (len(x) - frame_len) // shift
     window = np.hamming(frame_len)
-    fb = _mel_filterbank()
+    fb = _get_mel_filterbank()
     # Frame the whole signal once, then one batched FFT instead of a Python loop
     # over frames: identical output, far cheaper on longer clips.
     idx = np.arange(frame_len)[None, :] + shift * np.arange(n_frames)[:, None]
@@ -430,6 +451,26 @@ def _apply_lfr(feat, m: int = LFR_M, n: int = LFR_N):
     starts = list(range(0, feat.shape[0] - m + 1, n))
     out = np.concatenate([feat[i:i + m].reshape(-1) for i in starts])
     return out.reshape(len(starts), m * feat.shape[1])
+
+
+def _trim_silent_tail(feat):
+    """Drop trailing LFR frames that are entirely at the log floor.
+
+    The exported int8 graph returns NaN for *every* frame when the tail of the
+    input is all-zero energy: measured on this host, a clip whose last LFR
+    frames are pure silence decodes to nothing, while the same clip with a tone
+    tail decodes fine and a silent *head* never breaks it. A frame counts as
+    silent only when every one of its 80 mel values sits at the log(1e-10)
+    floor, so quiet speech is never trimmed. Keeps at least one frame.
+    """
+    import numpy as np
+    if feat.shape[0] <= 1:
+        return feat
+    silent = feat.max(axis=1) <= -23.0
+    if not silent.any():
+        return feat
+    live = np.nonzero(~silent)[0]
+    return feat[: int(live[-1]) + 1] if live.size else feat[:1]
 
 
 # --------------------------------------------------------------------------- audio
@@ -901,12 +942,13 @@ class _OnnxBackend:
         # from the ZONOS3 backbone and, measured, decodes slower anyway.
         opts.intra_op_num_threads = max(1, int(threads))
         self.info = _resolve_providers(ort, providers, threads=int(threads))
-        # _build_session both creates the session and resolves the *real* device:
-        # a GPU build that lists CUDAExecutionProvider but lacks cuDNN must not
-        # report GPU, so the probe runs before the device is finalised.
+        # _build_session creates the session and records the provider it
+        # actually runs on, so status reports what ran rather than what was
+        # requested.
         self._session = _build_session(ort, model_path, opts, self.info)
         self.text_norm = TEXT_NORM_ON if use_itn else 1
         self._vocab = _load_vocab(tokens_path)
+        self._token_to_id = {token: idx for idx, token in self._vocab.items()}
         self._cjk_ids = _cjk_token_ids(self._vocab)
         self._vad_filter = vad_filter
         self._lock = threading.Lock()
@@ -939,14 +981,25 @@ class _OnnxBackend:
             if via == "vad" and samples.size < total:
                 logger.debug("sensevoice: VAD kept %.2fs of %.2fs before decode",
                              samples.size / SR, total / SR)
-        feat = _apply_lfr(_fbank(samples))
+        feat = _trim_silent_tail(_apply_lfr(_fbank(samples)))
         with self._lock:
-            logits = self._session.run(None, {
-                "x": feat[None].astype(np.float32),
-                "x_length": np.array([feat.shape[0]], dtype=np.int32),
-                "language": np.array([int(language)], dtype=np.int32),
-                "text_norm": np.array([self.text_norm], dtype=np.int32),
-            })[0][0]
+            def _run(feat_in):
+                return self._session.run(None, {
+                    "x": feat_in[None].astype(np.float32),
+                    "x_length": np.array([feat_in.shape[0]], dtype=np.int32),
+                    "language": np.array([int(language)], dtype=np.int32),
+                    "text_norm": np.array([self.text_norm], dtype=np.int32),
+                })[0][0]
+            logits = _run(feat)
+            if not np.isfinite(logits).all():
+                # The int8 export occasionally emits NaN on an edge the tail
+                # trim does not cover; dropping one LFR frame (60 ms) and
+                # retrying recovers it. A still-NaN second pass is left to the
+                # collapse below, which treats NaN argmax as a blank.
+                if feat.shape[0] > 1:
+                    logger.debug("sensevoice: non-finite logits; retrying "
+                                 "without the last LFR frame")
+                    logits = _run(feat[:-1])
 
         # An explicit English hint must not decode CJK: the language input alone
         # still lets a stray CJK piece win a frame (see _CJK_RANGES).
@@ -970,7 +1023,7 @@ class _OnnxBackend:
             intensity=None, raw_tokens=tokens)
 
         if parsed.emotion not in ("neutral", "unknown"):
-            idx = next((k for k, v in vocab.items() if v == f"<|{parsed.emotion.upper()}|>"), None)
+            idx = self._token_to_id.get(f"<|{parsed.emotion.upper()}|>")
             if idx is not None:
                 probs = _row_softmax(logits, idx)
                 if probs:
@@ -1197,10 +1250,13 @@ class SenseVoiceEmotion:
       so it is opt-in and it cannot supply ``intensity``.
     * ``auto`` — sherpa when importable, else onnx.
 
-    ``providers`` selects the execution device for the ``onnx`` backend: ``auto``
-    (CPU), ``gpu`` (CUDA when the build can drive it) or ``cpu``. sherpa-onnx is
-    a C++ runtime without an ORT provider switch, so this setting applies to the
-    ``onnx`` engine only; with ``sherpa`` the reported device stays CPU.
+    ``providers`` selects the execution device for the ``onnx`` backend, but
+    the session is always built CPU-only: the int8 export is latency-bound and
+    CUDA buys nothing on utterances this size, so ``auto``/``gpu`` resolve to
+    the CPU provider and the reported device stays truthful. The GPU route is
+    the separate ``audiocpp_base_url`` path (``stt_device=gpu``), not a provider
+    switch. sherpa-onnx is a C++ runtime without an ORT provider switch, so with
+    ``sherpa`` the reported device also stays CPU.
     """
 
     def __init__(self, model_dir: Optional[Path] = None, *, enabled: bool = True,
@@ -1524,11 +1580,21 @@ class SenseVoiceEmotion:
             # ~15-20 s) so the first utterance is fast. Nothing local to build —
             # the server runs its own VAD and stays resident between calls.
             if self._audiocpp_base_url:
+                # One warm at a time, same guard as the local path below: two
+                # racing preloads would both spawn a server and the second
+                # would fail to bind the port.
+                with self._preload_lock:
+                    if self._preloading:
+                        return
+                    self._preloading = True
                 try:
                     self._get_backend().ensure_server()
                 except Exception:  # noqa: BLE001 - warming is an optimisation
                     logger.debug("sensevoice: audio.cpp server warm failed",
                                  exc_info=True)
+                finally:
+                    with self._preload_lock:
+                        self._preloading = False
                 return
             # One load at a time: a second preload racing the first would build a
             # second ORT session, and the loser's object is leaked.

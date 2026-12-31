@@ -80,7 +80,7 @@ RESPONSE_GUIDANCE: dict[str, dict[str, str]] = {
 # Emotion labels SenseVoice does not emit but the pipeline may synthesise from
 # context (e.g. repeated short angry turns -> "frustrated").
 _ALIASES = {
-    "anger": "angry", "angry ": "angry", "mad": "angry", "irritated": "frustrated",
+    "anger": "angry", "mad": "angry", "irritated": "frustrated",
     "annoyed": "frustrated", "upset": "sad", "depressed": "sad", "scared": "fearful",
     "afraid": "fearful", "anxious": "fearful", "glad": "happy", "joyful": "happy",
     "enthusiastic": "excited", "shocked": "surprised", "revolted": "disgusted",
@@ -155,7 +155,7 @@ def annotate_user_text(text: str, emotion: Optional[str], intensity: float = 0.0
         if not interesting:
             return text
         return f"[voice: emotion=neutral events={','.join(interesting)}] {text}"
-    tag = f"[voice: emotion={key} intensity={intensity:.1f}"
+    tag = f"[voice: emotion={key} intensity={_as_intensity(intensity):.1f}"
     if interesting:
         tag += " events=" + ",".join(interesting)
     return f"{tag}] {text}"
@@ -583,10 +583,14 @@ def choose_direction(emotion: Optional[str], *, previous: Optional[str] = None,
         # offset is forced ODD. With a 2-wide spread (the common case at high
         # intensity) an even offset lands on the same parity as no history at all,
         # which made `previous` a no-op.
-        phase = 1 + 2 * (abs(hash(prev)) % max(1, len(options)))
+        # crc32, not hash(): string hashes are randomised per process, so hash()
+        # would make the same conversation replay differently after a restart.
+        import zlib
+        phase = 1 + 2 * (zlib.crc32(prev.encode("utf-8")) % max(1, len(options)))
     base = (turn - 1) + phase
     if seed is not None:
-        base += abs(hash(seed)) % max(1, len(options))
+        import zlib
+        base += zlib.crc32(str(seed).encode("utf-8")) % max(1, len(options))
 
     # Deeper intensity narrows toward the default; mild intensity wanders more,
     # because a barely-audible affect does not justify a strong stance change.

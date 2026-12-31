@@ -530,8 +530,12 @@ def _local_clips() -> list[Dict[str, Any]]:
     for f in root.iterdir():
         if f.suffix.lower() not in _CLIP_SUFFIXES or not f.is_file():
             continue
-        out.append({"name": f.stem, "file": f.name, "bytes": f.stat().st_size})
-    out.sort(key=lambda v: v["name"])
+        stat = f.stat()
+        out.append({"name": f.stem, "file": f.name, "bytes": stat.st_size,
+                    "_mtime": stat.st_mtime})
+    out.sort(key=lambda v: v["_mtime"], reverse=True)
+    for entry in out:
+        entry.pop("_mtime", None)
     return out
 
 
@@ -774,6 +778,7 @@ def _default_sensevoice_dir() -> Path:
 def _sensevoice_version() -> Dict[str, Any]:
     """The SenseVoice STT layer: which engine and which model files back it."""
     engine, folder = "onnx", _default_sensevoice_dir()
+    settings: Dict[str, Any] = {}
     try:
         from hermes_cli import config as _config
         raw = _config.load_config() or {}
@@ -787,6 +792,12 @@ def _sensevoice_version() -> Dict[str, Any]:
     except Exception:  # noqa: BLE001 - a version probe must never raise
         pass
     models = sorted(path.name for path in folder.glob("*.onnx")) if folder.is_dir() else []
+    if str(settings.get("stt_device") or "cpu").lower() in ("gpu", "audiocpp"):
+        # The recogniser is an audio.cpp server, not a local ONNX file; the
+        # ONNX folder is only the CPU fallback and would read as "missing".
+        return {"name": "SenseVoice", "version": "audio.cpp", "commit": "",
+                "state": "ok",
+                "note": f"GPU path via {settings.get('audiocpp_url') or 'audio.cpp server'}"}
     return {"name": "SenseVoice", "version": engine, "commit": "", "state": "ok" if models else "missing",
             "note": ", ".join(models) if models else
                     f"no ONNX model in {folder} — run scripts/setup_sensevoice.py"}
