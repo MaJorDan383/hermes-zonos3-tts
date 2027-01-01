@@ -246,11 +246,13 @@ function VoicePicker({ ctx, status }) {
  * grey highlight (border + tint + weight) — no orange — so the active
  * period/device reads at a glance without a separate readout.
  */
-function ToggleRow({ icon, label, value, onChange, title, disabled }) {
+function ToggleRow({ icon, label, value, onChange, title, disabled, beige }) {
   // Load/Unload control as a full-width pill button in the Unsloth popup's
-  // pill shape/size (radius 999, 2px 8px, 11px, weight 600) — grey tones, not
-  // Unsloth's accent. Icon + label carry the state (Load model / Unload model).
+  // pill shape/size (radius 999, 2px 8px, 11px, weight 600). Grey tones by
+  // default; with `beige`, the loaded state gets a very subtle beige tint.
+  // Icon + label carry the state (Load model / Unload model).
   const on = value !== false
+  const loadedBeige = Boolean(beige && on)
   return jsx('div', {
     title: title || label,
     onPointerDown: (e) => { e.stopPropagation() },
@@ -265,8 +267,12 @@ function ToggleRow({ icon, label, value, onChange, title, disabled }) {
         display: 'flex', alignItems: 'center', gap: 6, width: '100%',
         padding: '2px 8px', borderRadius: 999, fontSize: 11, fontWeight: 600,
         cursor: 'pointer', font: 'inherit', color: 'inherit',
-        border: '1px solid rgba(127,127,127,0.35)',
-        background: 'rgba(127,127,127,0.07)'
+        border: loadedBeige
+          ? '1px solid rgba(196,176,138,0.45)'
+          : '1px solid rgba(127,127,127,0.35)',
+        background: loadedBeige
+          ? 'rgba(222,208,180,0.18)'
+          : 'rgba(127,127,127,0.07)'
       },
       children: [
         jsx(Codicon, { name: icon, className: 'text-xs' }),
@@ -777,6 +783,7 @@ function ZonosChip({ ctx }) {
             icon: warm ? 'debug-stop' : 'play',
             label: warm ? 'Unload model' : 'Load model',
             value: warm,
+            beige: true,
             disabled: !state.ok || busyUnload || busyLoad
               || Boolean(state.ok && state.tts_leased),
             onChange: (next) => { if (next) { loadModel() } else { unload() } },
