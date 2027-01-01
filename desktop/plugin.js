@@ -62,17 +62,8 @@ function label(state) {
   const tts = state.tts
   if (tts === 'loading' || tts === 'starting') return 'ZONOS3 warming…'
   if (tts === 'unloading') return 'ZONOS3 stopping…'
-  if (tts === 'warm') return 'ZONOS3 warm'
-  if (tts === 'unloaded') return 'ZONOS3 unloaded'
+  if (tts === 'warm' || tts === 'unloaded') return 'ZONOS3'
   return `ZONOS3 ${tts || 'unknown'}`
-}
-
-/** "5 min" / "90 s" — a window, phrased for a menu row. */
-function windowText(seconds) {
-  const s = Number(seconds)
-  if (!Number.isFinite(s) || s <= 0) return 'never'
-  if (s % 60 === 0) return `${s / 60} min`
-  return `${Math.round(s)} s`
 }
 
 /**
@@ -247,24 +238,109 @@ function VoicePicker({ ctx, status }) {
   })
 }
 
-/** Unsloth-style toggle row: icon, bold label, On/Off capsule readout.
- * `on` is whether this row is the current selection. */
-function ToggleRow({ icon, label, on, onSelect, title }) {
+/**
+ * Pill-button row, Basalt chip style (single-line mode): icon + label, then
+ * the options as plain <button>s flowing flush right after the label.
+ * stopPropagation + preventDefault keeps the menu open while picking, and
+ * onChange fires only for a different option. The selected pill carries a
+ * grey highlight (border + tint + weight) — no orange — so the active
+ * period/device reads at a glance without a separate readout.
+ */
+function ToggleRow({ icon, label, value, onChange, title, disabled }) {
+  // Settings-only row (Basalt/Unsloth chip style): whole row is a menu item,
+  // click-to-apply. The On / muted Off capsule is the readout.
+  const on = value !== false
   return jsx(DropdownMenuItem, {
     title: title || label,
-    onSelect,
+    disabled: Boolean(disabled),
+    onSelect: () => { if (!disabled) onChange(!on) },
     children: [
       jsx(Codicon, { name: icon, className: 'mr-2 text-xs' }),
       jsx('span', { className: 'font-medium', children: label }),
       jsx('span', {
         style: {
-          marginLeft: 8, padding: '0 6px', borderRadius: 999, fontSize: 11,
-          fontWeight: 600, color: on ? '#7ee787' : undefined,
-          background: on ? 'rgba(46,160,67,0.12)' : 'rgba(127,127,127,0.10)',
-          border: on ? '1px solid rgba(46,160,67,0.42)' : '1px solid rgba(127,127,127,0.25)'
+          marginLeft: 8, padding: '2px 8px', borderRadius: 999, fontSize: 11,
+          fontWeight: 600, color: on ? '#fbbf24' : undefined,
+          background: on ? 'rgba(251,146,60,0.12)' : 'rgba(127,127,127,0.10)',
+          border: on ? '1px solid rgba(251,146,60,0.42)' : '1px solid rgba(127,127,127,0.25)'
         },
         children: on ? 'On' : 'Off'
       })
+    ]
+  })
+}
+
+function PillRow({ icon, label, value, options, onChange, disabled, title }) {
+  const cur = String(value)
+  const pill = (o) => {
+    const selected = String(o.value) === cur
+    return jsx('button', {
+      key: String(o.value),
+      type: 'button',
+      'aria-pressed': selected,
+      onClick: (e) => {
+        e.stopPropagation(); e.preventDefault()
+        if (!selected) onChange(o.value)
+      },
+      style: {
+        fontSize: 12, padding: '2px 8px', borderRadius: 6, cursor: 'pointer',
+        border: selected ? '1px solid rgba(190,190,190,0.75)' : '1px solid rgba(127,127,127,0.35)',
+        background: selected ? 'rgba(170,170,170,0.22)' : 'rgba(127,127,127,0.07)',
+        color: 'inherit', font: 'inherit',
+        fontWeight: selected ? 600 : 400
+      },
+      children: o.label
+    })
+  }
+  return jsx('div', {
+    title,
+    style: {
+      display: 'flex', alignItems: 'center', gap: 8,
+      padding: '2px 8px', fontSize: 13,
+      opacity: disabled ? 0.55 : 1, pointerEvents: disabled ? 'none' : 'auto'
+    },
+    onPointerDown: (e) => { e.stopPropagation() },
+    children: [
+      jsx(Codicon, { key: 'ic', name: icon, className: 'shrink-0 text-xs' }),
+      jsx('span', { key: 'lb', style: { opacity: 0.85 }, children: label }),
+      jsx('span', {
+        key: 'pills',
+        style: { display: 'flex', gap: 4 },
+        children: options.map((o) => pill(o))
+      })
+    ]
+  })
+}
+
+/**
+ * Speaker glyph for the chip: crossed out when idle, grey outline when warm.
+ * Inline SVG (not a Codicon) so the two states read at a glance: an X over
+ * the speaker means unloaded, a grey-outlined speaker with waves means warm.
+ */
+function ChipSpeaker({ warm }) {
+  const stroke = warm ? '#9ca3af' : 'currentColor'
+  return jsx('svg', {
+    viewBox: '0 0 24 24',
+    width: 14,
+    height: 14,
+    fill: 'none',
+    stroke,
+    strokeWidth: 1.8,
+    strokeLinecap: 'round',
+    strokeLinejoin: 'round',
+    'aria-hidden': true,
+    className: 'hermes-zonos-chip-icon',
+    children: [
+      jsx('path', { d: 'M11 5 6 9H2v6h4l5 4V5z' }),
+      warm
+        ? [
+            jsx('path', { key: 'w1', d: 'M15.5 8.5a5 5 0 0 1 0 7' }),
+            jsx('path', { key: 'w2', d: 'M18.5 5.5a9.5 9.5 0 0 1 0 13' })
+          ]
+        : [
+            jsx('path', { key: 'x1', d: 'm4 4 16 16' }),
+            jsx('path', { key: 'x2', d: 'M20 4 4 20' })
+          ]
     ]
   })
 }
@@ -276,10 +352,17 @@ function ZonosChip({ ctx }) {
     refetchInterval: POLL_MS
   })
   const [busyUnload, setBusy] = useState(false)
+  const [busyLoad, setBusyLoad] = useState(false)
   const [unloadError, setError] = useState('')
   const [busyStt, setBusyStt] = useState(false)
+  const [busySttLoad, setBusySttLoad] = useState(false)
   const [sttError, setSttError] = useState('')
   const [checking, setChecking] = useState(false)
+  const [updating, setUpdating] = useState(false)
+  const [updateDetail, setUpdateDetail] = useState('')
+  // Optimistic GPU/CPU highlight: the pill flips on click, not on the next
+  // 4 s poll. Cleared once the polled backend catches up (or on POST failure).
+  const [deviceOverride, setDeviceOverride] = useState(null)
 
   // Versions are slow-moving, so poll rarely. `fetch=0` keeps the poll off the
   // network; the "Check now" row asks for fetch=1 explicitly.
@@ -294,9 +377,70 @@ function ZonosChip({ ctx }) {
     setError('')
   }, [status.data && status.data.tts])
 
+  // The unload click spins until the polled state actually lands on
+  // 'unloaded' — a stop can take up to ~25 s (terminate wait + probe), so a
+  // fixed-length refetch chain used to give up while the engine was still
+  // exiting and the chip kept reading warm.
+  useEffect(() => {
+    if (busyUnload && status.data && status.data.ok
+      && status.data.tts === 'unloaded') {
+      setBusy(false)
+    }
+  }, [busyUnload, status.data && status.data.ok, status.data && status.data.tts])
+
+  // Load clicks clear as soon as the polled state lands on warm / loaded,
+  // rather than waiting out the whole refetch chain.
+  useEffect(() => {
+    if (busyLoad && status.data && status.data.ok
+      && status.data.tts === 'warm') {
+      setBusyLoad(false)
+    }
+  }, [busyLoad, status.data && status.data.ok, status.data && status.data.tts])
+
+  useEffect(() => {
+    if (busySttLoad && status.data && status.data.stt
+      && status.data.stt.loaded) {
+      setBusySttLoad(false)
+    }
+  }, [busySttLoad, status.data && status.data.stt && status.data.stt.loaded])
+
+  // The override has served its purpose once the polled backend matches it.
+  useEffect(() => {
+    if (deviceOverride
+      && status.data && status.data.stt
+      && ((deviceOverride === 'audiocpp') === (status.data.stt.backend === 'audiocpp'))) {
+      setDeviceOverride(null)
+    }
+  }, [deviceOverride, status.data && status.data.stt && status.data.stt.backend])
+
+  const behindItems = ((versions.data && versions.data.items) || [])
+    .filter((it) => it.name !== 'Plugin' && it.state === 'behind')
+  const updateWhich = behindItems.length === 1
+    ? ({ Engine: 'engine', 'audio.cpp': 'audiocpp', 'TTS model': 'tts-model',
+         'SenseVoice model': 'stt-model' }[behindItems[0].name] || 'all')
+    : 'all'
+  const runUpdate = () => {
+    setUpdating(true)
+    setUpdateDetail('')
+    ctx.rest('/update', { method: 'POST', body: { which: updateWhich }, timeoutMs: 10000 })
+      .then(() => {
+        const poll = () => ctx.rest('/update-status', { timeoutMs: 10000 })
+          .then((s) => {
+            if (s && s.state === 'running') { setTimeout(poll, 2000); return }
+            setUpdating(false)
+            setUpdateDetail((s && s.detail) || '')
+            versions.refetch()
+            status.refetch()
+          })
+          .catch(() => { setUpdating(false) })
+        poll()
+      })
+      .catch((err) => { setUpdating(false); setUpdateDetail(String((err && err.message) || err)) })
+  }
   const state = status.data || { ok: false }
   const offline = !state.ok && Boolean(state.reason)
   const warm = state.ok && state.tts === 'warm'
+  const sttLoaded = Boolean(state.ok && state.stt && state.stt.loaded)
   const busy = state.ok && (state.tts === 'loading' || state.tts === 'starting'
     || state.tts === 'unloading')
   const current = state.ok ? state.unload_after : undefined
@@ -337,13 +481,15 @@ function ZonosChip({ ctx }) {
     ctx
       .rest('/unload', { method: 'POST' })
       .then(() => {
-        // The engine stops on the agent's next poll (~1 s), so poll a little
-        // faster for a moment rather than refetching once and showing "warm".
+        // The engine stops on the agent's next poll (~1 s), then exits —
+        // terminate wait plus socket probe can run to ~25 s. Keep refetching
+        // until the state lands on 'unloaded' (the effect above clears the
+        // spinner); the 40-try cap is only a safety net for a wedged stop.
         let tries = 0
         const tick = () => {
           status.refetch().finally(() => {
             tries += 1
-            if (tries < 8) window.setTimeout(tick, 700)
+            if (tries < 40) window.setTimeout(tick, 700)
             else setBusy(false)
           })
         }
@@ -352,6 +498,29 @@ function ZonosChip({ ctx }) {
       .catch((err) => {
         setBusy(false)
         setError(String((err && err.message) || err || 'unload failed'))
+      })
+  }
+
+  const loadModel = () => {
+    setBusyLoad(true)
+    ctx
+      .rest('/load', { method: 'POST' })
+      .then(() => {
+        // The engine warms on the agent's next poll (~1 s) then takes ~14 s to
+        // come up. Keep refetching until the state lands on 'warm'.
+        let tries = 0
+        const tick = () => {
+          status.refetch().finally(() => {
+            tries += 1
+            if (tries < 40) window.setTimeout(tick, 700)
+            else setBusyLoad(false)
+          })
+        }
+        window.setTimeout(tick, 400)
+      })
+      .catch((err) => {
+        setBusyLoad(false)
+        setError(String((err && err.message) || err || 'load failed'))
       })
   }
 
@@ -376,6 +545,29 @@ function ZonosChip({ ctx }) {
       })
   }
 
+  const loadStt = () => {
+    setBusySttLoad(true)
+    ctx
+      .rest('/stt/load', { method: 'POST' })
+      .then(() => {
+        // Warming takes ~1-6 s (session build + warm decode); keep refetching
+        // until the state lands on loaded.
+        let tries = 0
+        const tick = () => {
+          status.refetch().finally(() => {
+            tries += 1
+            if (tries < 12) window.setTimeout(tick, 700)
+            else setBusySttLoad(false)
+          })
+        }
+        window.setTimeout(tick, 400)
+      })
+      .catch((err) => {
+        setBusySttLoad(false)
+        setSttError(String((err && err.message) || err || 'load failed'))
+      })
+  }
+
   return jsx(DropdownMenu, {
     children: [
       jsx(DropdownMenuTrigger, {
@@ -391,11 +583,16 @@ function ZonosChip({ ctx }) {
           ),
           title: offline ? `ZONOS3 agent half: ${state.reason}` : undefined,
           children: [
-            jsx(Codicon, {
-              name: busy ? 'sync' : warm ? 'unmute' : 'mute',
-              spinning: Boolean(busy),
-              className: 'hermes-zonos-chip-icon'
-            }),
+            busy || busyUnload
+              ? jsx(Codicon, {
+                name: 'sync',
+                spinning: true,
+                className: 'hermes-zonos-chip-icon'
+              })
+              : jsx('span', {
+                className: warm ? 'hermes-zonos-chip-ring' : undefined,
+                children: jsx(ChipSpeaker, { warm })
+              }),
             jsx('span', { className: 'hermes-zonos-chip-label', children: label(state) })
           ]
         })
@@ -441,7 +638,11 @@ function ZonosChip({ ctx }) {
           jsx('div', { className: NOTE, children: webUiNote }),
           jsx(DropdownMenuSeparator, {}),
           jsx('div', { className: MENU_LABEL, children: 'Versions' }),
-          ...((versions.data && versions.data.items) || []).map((it) =>
+          // Plugin itself auto-updates via Hermes — only the TTS/STT engines
+          // and models belong here.
+          ...((versions.data && versions.data.items) || [])
+            .filter((it) => it.name !== 'Plugin')
+            .map((it) =>
             jsx('div', {
               key: it.name,
               className: 'flex items-baseline gap-1.5 px-2 text-[0.6875rem]',
@@ -458,125 +659,136 @@ function ZonosChip({ ctx }) {
               ]
             })
           ),
-          (versions.data && versions.data.items || []).some((i) => i.state === 'behind')
+          ...((versions.data && versions.data.items) || [])
+            .filter((it) => it.state === 'behind')
+            .map((it) =>
+              jsx('div', {
+                key: 'behind-' + it.name,
+                className: NOTE,
+                children: it.name
+                  + (it.behind ? ` is ${it.behind} commit(s) behind` : ' is behind')
+                  + (it.update_script
+                    ? `. Run: bash ~/.hermes/${it.update_script} (Windows: ~/AppData/Local/hermes)`
+                    : it.update_hint ? `. ${it.update_hint}` : '.')
+              })),
+          behindItems.length === 0
             ? jsx('div', {
               className: NOTE,
-              children: (() => {
-                const e = (versions.data.items || []).find((i) => i.state === 'behind')
-                return `Engine is ${e.behind} commit(s) behind and needs a REBUILD. `
-                  + `Run: bash ~/.hermes/${e.update_script} (Windows: ~/AppData/Local/hermes)`
-              })()
-            })
-            : jsx('div', {
-              className: NOTE,
               children: 'SenseVoice has no upstream ONNX to pull; its export is frozen.'
-            }),
-          jsx(DropdownMenuItem, {
-            disabled: Boolean(checking),
-            onSelect: (e) => {
-              if (e && e.preventDefault) e.preventDefault()
-              setChecking(true)
-              ctx
-                .rest('/versions?fetch=1', { timeoutMs: 60000 })
-                .then(() => versions.refetch())
-                .catch(() => {})
-                .finally(() => setChecking(false))
-            },
-            children: [
-              jsx(Codicon, {
-                name: checking ? 'sync' : 'refresh',
-                spinning: Boolean(checking),
-                className: 'mr-2 text-xs'
-              }),
-              checking ? 'Checking…' : 'Check engine for updates'
-            ]
-          }),
-          jsx(DropdownMenuSeparator, {}),
-          jsx('div', { className: MENU_LABEL, children: 'Unload after idle' }),
-          jsx('div', {
-            className: NOTE,
-            children: state.ok
-              ? `Now: ${windowText(current)} after the last utterance`
-              : 'Waiting for the agent half'
-          }),
-          ...WINDOWS.map((w) =>
-            jsx(ToggleRow, {
-              key: w.seconds,
-              icon: Number(current) === w.seconds ? 'check' : 'blank',
-              label: `Keep loaded ${w.minutes} min`,
-              on: Number(current) === w.seconds,
-              onSelect: () => save({ unload_after_seconds: w.seconds })
             })
-          ),
+            : null,
+          behindItems.length > 0 && !checking
+            ? jsx(DropdownMenuItem, {
+              disabled: Boolean(updating),
+              className: 'font-bold text-(--ui-warning, #d19a66)',
+              onSelect: (e) => {
+                if (e && e.preventDefault) e.preventDefault()
+                if (!updating) runUpdate()
+              },
+              children: [
+                jsx(Codicon, {
+                  name: updating ? 'sync' : 'arrow-up',
+                  spinning: Boolean(updating),
+                  className: 'mr-2 text-xs'
+                }),
+                updating ? 'Updating…' : `Update ${behindItems.length === 1 ? behindItems[0].name : 'all'}`
+              ]
+            })
+            : jsx(DropdownMenuItem, {
+              disabled: Boolean(checking) || Boolean(updating),
+              onSelect: (e) => {
+                if (e && e.preventDefault) e.preventDefault()
+                setChecking(true)
+                ctx
+                  .rest('/versions?fetch=1', { timeoutMs: 60000 })
+                  .then(() => versions.refetch())
+                  .catch(() => {})
+                  .finally(() => setChecking(false))
+              },
+              children: [
+                jsx(Codicon, {
+                  name: checking ? 'sync' : 'refresh',
+                  spinning: Boolean(checking),
+                  className: 'mr-2 text-xs'
+                }),
+                checking ? 'Checking…' : 'Check for updates'
+              ]
+            }),
+          updateDetail
+            ? jsx('div', { className: NOTE, children: updateDetail })
+            : null,
           jsx(DropdownMenuSeparator, {}),
+          jsx('div', { className: MENU_LABEL, children: 'ZONOS3 TTS Model' }),
           jsx(ToggleRow, {
-            icon: Number(current) === 60 ? 'check' : 'blank',
-            label: 'Keep loaded 1 min',
-            on: Number(current) === 60,
-            onSelect: () => save({ unload_after_seconds: 60 })
-          }),
-          jsx('div', {
-            className: NOTE,
-            children: 'Applies to the next idle release (the agent re-reads this window within ~2 s).'
-          }),
-          jsx(DropdownMenuSeparator, {}),
-          jsx('div', { className: MENU_LABEL, children: 'Free VRAM now' }),
-          jsx(DropdownMenuItem, {
-            disabled: busyUnload || !warm || Boolean(state.ok && state.tts_leased),
-            onSelect: () => unload(),
-            children: [
-              jsx(Codicon, {
-                name: busyUnload ? 'sync' : 'debug-stop',
-                spinning: Boolean(busyUnload),
-                className: 'mr-2 text-xs'
-              }),
-              busyUnload
-                ? 'Unloading…'
-                : warm
-                  ? 'Unload model now'
-                  : 'Not loaded'
-            ]
+            icon: warm ? 'debug-stop' : 'play',
+            label: warm ? 'Unload model' : 'Load model',
+            value: warm,
+            disabled: !state.ok || busyUnload || busyLoad
+              || Boolean(state.ok && state.tts_leased),
+            onChange: (next) => { if (next) { loadModel() } else { unload() } },
+            title: warm
+              ? 'Unload the ZONOS3 engine now, freeing weights, KV cache and CUDA context. The engine warms again on the next utterance.'
+              : 'Load the ZONOS3 engine now (no lease taken — the idle-unload window still applies).'
           }),
           unloadError
             ? jsx('div', { className: NOTE, children: unloadError })
-            : state.ok && state.tts_leased && warm
-              ? jsx('div', {
-                className: NOTE,
-                children: 'A surface holds the engine — release it (stop read-aloud) first.'
-              })
-              : jsx('div', {
-                className: NOTE,
-                children: 'Stops the engine process: reclaims weights, KV cache and CUDA context.'
-              }),
+            : null,
           jsx(DropdownMenuSeparator, {}),
-          jsx('div', { className: MENU_LABEL, children: 'Speech recognition' }),
-          jsx(DropdownMenuItem, {
-            disabled: busyStt || !state.ok || !state.stt
-              || state.stt.loaded === false || Boolean(state.stt_leased),
-            onSelect: () => unloadStt(),
-            children: [
-              jsx(Codicon, {
-                name: busyStt ? 'sync' : 'debug-stop',
-                spinning: Boolean(busyStt),
-                className: 'mr-2 text-xs'
-              }),
-              busyStt
-                ? 'Releasing…'
-                : state.stt
-                  ? (state.stt.loaded === false ? 'STT not loaded' : 'Unload STT (free RAM)')
-                  : 'STT not registered'
-            ]
+          jsx('div', { className: MENU_LABEL, children: 'SenseVoice STT Model' }),
+          jsx(ToggleRow, {
+            icon: sttLoaded ? 'debug-stop' : 'play',
+            label: sttLoaded ? 'Unload model' : 'Load model',
+            value: sttLoaded,
+            disabled: !state.ok || !state.stt || busyStt || busySttLoad
+              || Boolean(state.stt_leased),
+            onChange: (next) => { if (next) { loadStt() } else { unloadStt() } },
+            title: sttLoaded
+              ? 'Unload the SenseVoice recogniser now, freeing its RAM (and the audio.cpp server on GPU). It warms again on the next utterance.'
+              : 'Load the SenseVoice recogniser now (no lease taken — the idle-unload window still applies).'
+          }),
+          jsx('div', {
+            className: NOTE,
+            children: (deviceOverride || (state.stt && state.stt.backend === 'audiocpp' ? 'audiocpp' : 'cpu')) === 'audiocpp' ? 'Free VRAM' : 'Free RAM'
+          }),
+          jsx(PillRow, {
+            icon: 'vm',
+            label: 'SenseVoice device',
+            value: deviceOverride || (state.stt && state.stt.backend === 'audiocpp' ? 'audiocpp' : 'cpu'),
+            options: [
+              { value: 'audiocpp', label: 'GPU' },
+              { value: 'cpu', label: 'CPU' }
+            ],
+            onChange: (v) => {
+              setDeviceOverride(v)
+              ctx.rest("/settings", { method: "POST", body: { stt_device: v } })
+                .then(() => status.refetch())
+                .catch((err) => {
+                  setDeviceOverride(null)
+                  setSttError(String((err && err.message) || err || 'device switch failed'))
+                })
+            },
+            disabled: !state.stt || Boolean(state.stt_leased),
+            title: 'GPU runs SenseVoice on the audio.cpp server; CPU uses the local ONNX model. Switching applies immediately.'
           }),
           sttError
             ? jsx('div', { className: NOTE, children: sttError })
             : state.stt_leased
               ? jsx('div', { className: NOTE, children: 'A recording surface holds the recogniser.' })
-              : jsx('div', {
-                className: NOTE,
-                children: state.stt
-                  ? 'SenseVoice is CPU-only: this frees ~323 MB RAM, no VRAM. The voice engine stays loaded.'
-                  : 'Enable stt_enabled and set stt.provider: sensevoice to use it.'
-              })
+              : null,
+          jsx(DropdownMenuSeparator, {}),
+          jsx('div', { className: MENU_LABEL, children: 'Unload after idle' }),
+          jsx(PillRow, {
+            icon: 'check',
+            label: 'Idle unload',
+            value: current === undefined ? '' : String(current),
+            options: WINDOWS.map((w) => ({
+              value: String(w.seconds),
+              label: `${w.minutes}m`
+            })),
+            onChange: (v) => save({ unload_after_seconds: Number(v) }),
+            disabled: !state.ok,
+            title: 'Idle auto-unload: the engine releases VRAM after this many minutes without an utterance. Applies to the next idle release (the agent re-reads this window within ~2 s).'
+          })
         ]
       })
     ]
@@ -584,8 +796,10 @@ function ZonosChip({ ctx }) {
 }
 
 const CHIP_CSS = `
-.hermes-zonos-chip { white-space: nowrap; }
+.hermes-zonos-chip { white-space: nowrap; border: 1px solid transparent; border-radius: 999px; }
 .hermes-zonos-chip-icon { font-size: 12px; opacity: .7; }
+.hermes-zonos-chip-ring { display: inline-flex; border: 1px solid #9ca3af; border-radius: 999px; padding: 1px; }
+.hermes-zonos-chip-hot { border: 1px solid #9ca3af; }
 .hermes-zonos-chip-hot .hermes-zonos-chip-icon { opacity: 1; }
 .hermes-zonos-chip-busy .hermes-zonos-chip-icon { opacity: 1; }
 .hermes-zonos-chip-offline .hermes-zonos-chip-label { opacity: .6; }

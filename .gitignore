@@ -19,3 +19,6 @@ runtime/
 Thumbs.db
 .vscode/
 .idea/
+
+# Model weights (live under $HERMES_HOME/models)
+*.gguf

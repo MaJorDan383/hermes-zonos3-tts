@@ -1037,6 +1037,27 @@ class _OnnxBackend:
         return parsed
 
 
+def _is_plain_pcm16_wav(data: bytes) -> bool:
+    """True only for a RIFF WAV whose fmt chunk is PCM (tag 1), 16-bit.
+
+    The audio.cpp server sniffs the container and 500s on anything else
+    (OGG/WebM/MP3/float WAV: "convert it first"), so this gates the
+    pass-through in ``_AudioCppBackend._prepare_upload``. WAVE_FORMAT_EXTENSIBLE
+    (0xFFFE) reports False here and is transcoded, which is safe.
+    """
+    if len(data) < 12 or data[:4] != b"RIFF" or data[8:12] != b"WAVE":
+        return False
+    pos = 12
+    while pos + 8 <= len(data):
+        size = int.from_bytes(data[pos + 4:pos + 8], "little")
+        if data[pos:pos + 4] == b"fmt " and size >= 16:
+            fmt = data[pos + 8:pos + 8 + size]
+            return (int.from_bytes(fmt[0:2], "little") == 1
+                    and int.from_bytes(fmt[14:16], "little") == 16)
+        pos += 8 + size + (size & 1)
+    return False
+
+
 class _AudioCppBackend:
     """SenseVoice running in an audio.cpp server process (Vulkan/CUDA, "gpu").
 
@@ -1152,16 +1173,77 @@ class _AudioCppBackend:
         logger.warning("sensevoice: %s", self.last_error)
         return False
 
-    def _build_wav(self, path: Path) -> bytes:
-        # audio.cpp converts to 16 kHz mono internally, so pass the original file
-        # through unchanged rather than re-encoding (avoids a double resample).
-        return Path(path).read_bytes()
+    def stop_server(self) -> bool:
+        """Stop the audio.cpp server this backend spawned; True when one was stopped.
+
+        Only a process this backend started is ours to stop. A server that was
+        already healthy (started externally) is left alone: it is not this
+        process's child, and the next `ensure_server` reuses it.
+        """
+        proc = self._server_proc
+        if proc is None or proc.poll() is not None:
+            self._server_proc = None
+            return False
+        try:
+            proc.terminate()
+            proc.wait(timeout=5)
+        except Exception:  # noqa: BLE001 - terminate may be ignored; force it
+            try:
+                proc.kill()
+            except Exception:  # noqa: BLE001 - already gone
+                pass
+        self._server_proc = None
+        logger.info("sensevoice: audio.cpp server stopped")
+        return True
+
+    def _prepare_upload(self, path: Path, ffmpeg: Optional[str] = None) -> bytes:
+        """WAV bytes for the upload, transcoding anything else first.
+
+        The server sniffs the container and 500s on anything that is not a
+        plain PCM16 WAV (OGG/WebM/MP3/float WAV all return "convert it
+        first"), while this backend labels every upload ``audio.wav``
+        regardless of the real container — so a voice note or a
+        browser-recorder WebM used to fail every time. A PCM16 WAV passes
+        through untouched; anything else goes through ffmpeg into a temp
+        mono 16 kHz pcm_s16le WAV. If ffmpeg is missing or the transcode
+        fails, fall back to the original bytes rather than breaking the
+        turn (the old pass-through behaviour).
+        """
+        data = Path(path).read_bytes()
+        if _is_plain_pcm16_wav(data):
+            return data
+        ff = ffmpeg or _find_ffmpeg()
+        if not ff:
+            return data
+        tmp: Optional[str] = None
+        try:
+            fd, tmp = tempfile.mkstemp(suffix=".wav", prefix="zonos3-audiocpp-")
+            os.close(fd)
+            kwargs: dict[str, Any] = {}
+            if os.name == "nt":
+                kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            subprocess.run(
+                [ff, "-v", "error", "-y", "-i", str(path),
+                 "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", tmp],
+                capture_output=True, timeout=120, **kwargs)
+            converted = Path(tmp).read_bytes()
+            if _is_plain_pcm16_wav(converted):
+                return converted
+        except Exception:  # noqa: BLE001 - keep the old pass-through behaviour
+            pass
+        finally:
+            if tmp:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+        return data
 
     def recognise(self, path: Path, *, language: int = 0,
                  text_norm: bool = True, ffmpeg: Optional[str] = None,
                  skip_gate: bool = False) -> EmotionResult:
         url = f"{self.base_url}/v1/audio/transcriptions"
-        wav = self._build_wav(Path(path))
+        wav = self._prepare_upload(Path(path), ffmpeg)
         boundary = "----zonos3audiocpp" + str(time.time_ns())
         body = b"".join([
             (f"--{boundary}\r\nContent-Disposition: form-data; "
@@ -1574,16 +1656,52 @@ class SenseVoiceEmotion:
         the recogniser stayed gone while the flags claimed it was ready.
         """
         with self._lock:
-            had = self._backend is not None
+            backend = self._backend
+            had = backend is not None
             self._backend = None
             self._warm_decoded = False
         with self._vad_lock:
             had = had or self._vad is not None
             self._vad = None
             self._vad_error = ""
+        if isinstance(backend, _AudioCppBackend):
+            # The wrapper alone is not the model: the audio.cpp server keeps it
+            # resident until its process stops. Free it too, or the next call
+            # just reuses a healthy server and "unload" frees nothing.
+            had = backend.stop_server() or had
         if had:
             logger.info("sensevoice: backend released (~323 MB, 0 VRAM)")
         return had
+
+    def refresh_device(self, device: str, audiocpp_url: Optional[str] = None) -> bool:
+        """Apply a live ``stt_device`` change without a restart.
+
+        The detector used to capture its backend target once at register(), so a
+        chip switch only rewrote config.yaml and the running host kept reporting
+        (and using) the old backend forever. Switching drops the cached backend
+        so the next utterance builds the new one — CPU builds the local ONNX
+        session, GPU/audio.cpp starts the server on first use — and stops a
+        spawned audio.cpp server when leaving the GPU path, or it keeps the
+        model resident under the new CPU backend. Returns True when the target
+        actually changed.
+        """
+        want = str(device or "cpu").strip().lower()
+        url = ((str(audiocpp_url or "").strip().rstrip("/") or None)
+               if want in ("gpu", "audiocpp") else None)
+        if url == self._audiocpp_base_url:
+            return False
+        with self._lock:
+            old = self._backend
+            self._backend = None
+            self._warm_decoded = False
+            self._audiocpp_base_url = url
+        if isinstance(old, _AudioCppBackend):
+            try:
+                old.stop_server()
+            except Exception:  # noqa: BLE001 - a stopped server is the point
+                pass
+        logger.info("sensevoice: device switched to %s", want)
+        return True
 
     def is_loaded(self) -> bool:
         return self._backend is not None
@@ -1797,10 +1915,7 @@ def make_stt_provider(detector: SenseVoiceEmotion, *, on_result=None,
             the previous release set — the recogniser would vanish mid-recording.
             """
             self._lease_held.add("surface")
-            timer = getattr(self, "_stt_timer", None)
-            if timer is not None:
-                timer.cancel()
-                self._stt_timer = None
+            self._cancel_stt_timer()
             self._det.preload()
 
         def release(self) -> None:
@@ -1809,27 +1924,41 @@ def make_stt_provider(detector: SenseVoiceEmotion, *, on_result=None,
             Independent of TTS: the recogniser is CPU/RAM, the voice engine is
             GPU/VRAM, and a user may well want one resident without the other.
 
-            ``stt_unload_after_seconds`` semantics:
+            ``unload_after_seconds`` semantics — the SAME window the chip's
+            Idle unload picker sets for the TTS engine, so both models idle
+            out together and there is one window to remember:
 
             * ``< 0`` — **always loaded**. ``release()`` drops the lease and does
               nothing else: the recogniser stays resident until the user unloads
-              it from the chip (``unload_now()``). This is the setting for "I
-              want it always loaded with a manual unload", and it is what makes
-              that request mean exactly one thing instead of "600 s after the
-              last thing that borrowed it".
+              it from the chip (``unload_now()``).
             * ``0`` — unload immediately on the last release.
             * ``> 0`` — arm a one-shot timer that the next ``warm()`` cancels.
 
             Note desktop dictation acquires on mic-open and releases on
             mic-close, so a positive window arms a timer after **every**
-            utterance; ``< 0`` is what stops that.
+            utterance; ``< 0`` is what stops that. Loading is lease-only on
+            GPU (mic / convo / wake-word acquire via ``warm()``) and preloaded
+            on CPU; neither path auto-unloads outside this window.
             """
             self._lease_held.clear()
-            window = self._stt_window()
+            self._cancel_stt_timer()
+            self._arm_idle()
+
+        def _cancel_stt_timer(self) -> None:
             cancel = getattr(self, "_stt_timer", None)
             if cancel is not None:
                 cancel.cancel()
                 self._stt_timer = None
+
+        def _arm_idle(self) -> None:
+            """Arm the shared idle-unload timer (used by release() and load_now()).
+
+            ``< 0`` pins resident, ``0`` unloads immediately, ``> 0`` arms a
+            one-shot timer the next ``warm()`` cancels — so a manual load is
+            never pinned by a lease, and a lease taken during the window is
+            never torn down by a timer a previous load/release set.
+            """
+            window = self._stt_window()
             if window < 0:
                 # Pinned: never schedule anything. The chip is the only unload.
                 return
@@ -1841,15 +1970,37 @@ def make_stt_provider(detector: SenseVoiceEmotion, *, on_result=None,
             self._stt_timer = timer
             timer.start()
 
+        def load_now(self) -> bool:
+            """Load the recogniser now (chip action), without taking a lease.
+
+            Preloads the backend and arms the same idle-unload timer
+            ``release()`` uses, so a manual load respects the chip's
+            ``unload_after_seconds`` and still unloads when idle. No lease is
+            recorded: a mic / convo / wake-word lease arriving afterwards
+            cancels the timer via ``warm()`` and ``release()`` re-arms it when
+            the surface lets go, exactly as if the load had been lease-only.
+            Returns True when a load was started or the backend is resident.
+            """
+            self._cancel_stt_timer()
+            try:
+                self._det.preload()
+            except Exception:  # noqa: BLE001 - warming is an optimisation
+                logger.debug("sensevoice: manual load failed", exc_info=True)
+                return False
+            self._arm_idle()
+            return True
+
         def _stt_window(self) -> float:
+            # The chip's Idle unload window, shared with the TTS engine — not a
+            # separate STT setting. Default 600 (10m) matches the chip default.
             try:
                 from hermes_cli.config import load_config_readonly
                 entry = ((load_config_readonly() or {}).get("plugins", {})
                          .get("entries", {}).get("zonos3-tts", {})
                          .get("settings", {}) or {})
-                return float(entry.get("stt_unload_after_seconds", 0.0) or 0.0)
+                return float(entry.get("unload_after_seconds", 600.0) or 0.0)
             except Exception:  # noqa: BLE001 - a settings read must not break STT
-                return 0.0
+                return 600.0
 
         def unload_now(self) -> bool:
             """Drop the backend immediately (chip action). True when one was held."""

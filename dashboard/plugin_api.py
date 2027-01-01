@@ -20,6 +20,8 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict
@@ -68,7 +70,7 @@ def _read_state() -> Dict[str, Any]:
     """
     folder = _state_path().parent
     best: Dict[str, Any] = {}
-    best_key = (-1.0, -1.0)
+    best_key = (-1.0, -1.0, -1.0)
     # Resolve the running engine ONCE, not per file. `_is_engine_process` used to
     # rebuild the whole process table per entry, so a directory with a dozen
     # publisher files cost a dozen snapshots per status poll.
@@ -115,7 +117,19 @@ def _read_state() -> Dict[str, Any]:
             evidence = 1.0
         else:
             evidence = 0.0
-        key = (evidence, at)
+        # STT evidence, mirroring the engine tier above: several hosts (gateway,
+        # relay, dashboard) publish their own recogniser snapshot, and a writer
+        # running older plugin code reports no `backend` and `loaded: false`.
+        # When that file's tick lands between the gateway's ticks the chip's
+        # "SenseVoice on GPU/CPU" label flipped every couple of seconds. A
+        # snapshot that names a backend (and, better, reports it loaded) is
+        # actual evidence of the recogniser that exists; an empty opinion is not.
+        stt = state.get("stt") if isinstance(state.get("stt"), dict) else {}
+        if stt.get("backend"):
+            stt_evidence = 2.0 if stt.get("loaded") else 1.0
+        else:
+            stt_evidence = 0.0
+        key = (evidence, stt_evidence, at)
         if key > best_key:
             best, best_key = state, key
     return best
@@ -392,6 +406,36 @@ def unload() -> Any:
             "message": "unload requested; the engine stops within a couple of seconds"}
 
 
+@router.post("/load")
+def load() -> Any:
+    """Ask a host to load the engine (warm it up without taking a lease).
+
+    Mirror of :func:`unload`: the supervisor lives in another process, so the
+    request is handed over as a file the heartbeat consumes. The spawn lock in
+    ``ensure_up`` elects a single spawner when several hosts see it at once.
+    """
+    state = _read_state()
+    why = _staleness(state)
+    if why:
+        return JSONResponse({"ok": False, "error": why}, status_code=503)
+    if _query_engine_pids():
+        return {"ok": True, "already": True, "state": "warm",
+                "message": "engine is already loaded"}
+    try:
+        path = _state_path().parent
+        path.mkdir(parents=True, exist_ok=True)
+        target = path / "_load_request.json"
+        tmp = target.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps({"reason": "manual", "requested_at": time.time()}),
+                       encoding="utf-8")
+        os.replace(tmp, target)
+    except Exception as exc:  # noqa: BLE001 - a UI request must not 500 opaquely
+        return JSONResponse({"ok": False, "error": f"could not queue load: {exc}"},
+                            status_code=500)
+    return {"ok": True, "queued": True,
+            "message": "load requested; the engine warms within a couple of seconds"}
+
+
 @router.post("/stt/unload")
 def stt_unload() -> Any:
     """Ask the agent process to release the SenseVoice backend.
@@ -444,6 +488,49 @@ def stt_unload() -> Any:
                        "couple of seconds"}
 
 
+@router.post("/stt/load")
+def stt_load() -> Any:
+    """Ask the agent process to load the SenseVoice backend (no lease taken).
+
+    Mirror of :func:`stt_unload`, via ``_stt_load_request.json``. The owning
+    process preloads and arms the same idle-unload timer ``release()`` uses,
+    so a manual load respects the chip's ``unload_after_seconds``; a mic /
+    convo / wake-word lease arriving afterwards cancels that timer via
+    ``warm()`` and re-arms it on release.
+    """
+    state = _read_state()
+    why = _staleness(state)
+    if why:
+        return JSONResponse({"ok": False, "error": why}, status_code=503)
+
+    stt = state.get("stt") or {}
+    if not stt:
+        return JSONResponse({
+            "ok": False,
+            "error": "the sensevoice STT provider is not registered "
+                     "(set stt_enabled: true and stt.provider: sensevoice)",
+        }, status_code=409)
+
+    if stt.get("loaded"):
+        return {"ok": True, "already": True, "message": "the recogniser is loaded"}
+
+    try:
+        folder = _state_path().parent
+        folder.mkdir(parents=True, exist_ok=True)
+        target = folder / "_stt_load_request.json"
+        tmp = target.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps({"reason": "manual", "requested_at": time.time()}),
+                       encoding="utf-8")
+        os.replace(tmp, target)
+    except Exception as exc:  # noqa: BLE001 - a UI request must not 500 opaquely
+        return JSONResponse({"ok": False, "error": f"could not queue load: {exc}"},
+                            status_code=500)
+
+    return {"ok": True, "queued": True,
+            "message": "STT load requested; the recogniser warms within a "
+                       "couple of seconds"}
+
+
 @router.post("/settings")
 def settings(payload: Dict[str, Any]) -> Any:
     """Persist residency policy into this plugin's settings subtree."""
@@ -476,6 +563,14 @@ def settings(payload: Dict[str, Any]) -> Any:
         value = str(payload["voice"] or "")
         save_plugin_setting(_PLUGIN_ID, ("voice",), value)
         written["voice"] = value
+
+    if "stt_device" in payload:
+        value = str(payload["stt_device"] or "cpu").strip().lower()
+        if value not in ("cpu", "audiocpp", "gpu"):
+            return JSONResponse({"ok": False, "error": "stt_device must be cpu or audiocpp"},
+                                status_code=400)
+        save_plugin_setting(_PLUGIN_ID, ("stt_device",), value)
+        written["stt_device"] = value
 
     if "emotion_aware" in payload:
         value = payload["emotion_aware"]
@@ -734,11 +829,183 @@ def _git_root(start: Path) -> Path:
     return start
 
 
+def _model_dir() -> Path:
+    try:
+        raw = str(_plugin_settings().get("model_dir") or "").strip()
+        if raw:
+            return Path(raw)
+    except Exception:  # noqa: BLE001
+        pass
+    return _hermes_home() / "models" / "zonos3-mini"
+
+
+_TTS_MODEL_FILES = ("backbone-ptq.gguf", "spk-encoder.gguf", "steer.gguf",
+                    "ssl-teacher.gguf", "zac-encoder.gguf", "zac-keep2.gguf")
+_TTS_MODEL_REPO = "Zyphra/ZONOS3-Mini"
+_STT_MODEL_FILES = {"model.int8.onnx": 239_233_841}
+_STT_MODEL_REPO = "csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
+
+
+def _hf_tree(repo: str, subdir: str) -> dict[str, int] | None:
+    import urllib.request
+    try:
+        req = urllib.request.Request(
+            f"https://huggingface.co/api/models/{repo}/tree/main/{subdir}"
+            "?recursive=false",
+            headers={"User-Agent": "hermes-zonos3-tts"})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            entries = json.loads(resp.read().decode("utf-8", "replace"))
+    except Exception:  # noqa: BLE001 - offline is not an error state
+        return None
+    out: dict[str, int] = {}
+    for e in entries if isinstance(entries, list) else []:
+        if isinstance(e, dict) and e.get("type") == "file" and isinstance(e.get("size"), int):
+            out[str(e.get("path") or "").rsplit("/", 1)[-1]] = e["size"]
+    return out
+
+
+def _tts_model_version(fetch: bool = False) -> Dict[str, Any]:
+    d = _model_dir()
+    missing = [f for f in _TTS_MODEL_FILES if not (d / f).is_file()]
+    if missing:
+        return {"name": "TTS model", "version": "missing", "commit": "",
+                "state": "missing", "note": f"{len(missing)} GGUF(s) missing: "
+                + ", ".join(missing[:3]) + ("…" if len(missing) > 3 else "")}
+    if not fetch:
+        return {"name": "TTS model", "version": _TTS_MODEL_REPO,
+                "commit": "", "state": "ok",
+                "note": "Sizes match the last downloaded snapshot; check for updates to compare with upstream."}
+    remote = _hf_tree(_TTS_MODEL_REPO, "gguf")
+    if remote is None:
+        return {"name": "TTS model", "version": _TTS_MODEL_REPO, "commit": "",
+                "state": "unknown", "note": "Could not reach Hugging Face."}
+    changed = [f for f in _TTS_MODEL_FILES
+               if remote.get(f) is not None and remote[f] != (d / f).stat().st_size]
+    if changed:
+        return {"name": "TTS model", "version": _TTS_MODEL_REPO, "commit": "",
+                "state": "behind", "behind": len(changed),
+                "note": f"{len(changed)} GGUF(s) differ from upstream: "
+                + ", ".join(changed[:3]) + ("…" if len(changed) > 3 else "")}
+    return {"name": "TTS model", "version": _TTS_MODEL_REPO, "commit": "",
+            "state": "ok", "note": "All 6 GGUFs match upstream sizes."}
+
+
+def _stt_model_version(fetch: bool = False) -> Dict[str, Any]:
+    settings = _plugin_settings()
+    if str(settings.get("stt_device") or "cpu").strip().lower() in ("gpu", "audiocpp"):
+        # The SenseVoice GGUF ships inside the audio.cpp release zip, so the
+        # audio.cpp row already tracks it.
+        return {"name": "SenseVoice model", "version": "audio.cpp release",
+                "commit": "", "state": "ok",
+                "note": "GGUF ships with the audio.cpp release (see audio.cpp row)."}
+    d = _hermes_home() / "models" / "sensevoice-onnx"
+    local = d / "model.int8.onnx"
+    if not local.is_file():
+        return {"name": "SenseVoice model", "version": "missing", "commit": "",
+                "state": "missing", "note": "model.int8.onnx not installed."}
+    if not fetch:
+        ok = local.stat().st_size == _STT_MODEL_FILES["model.int8.onnx"]
+        return {"name": "SenseVoice model", "version": _STT_MODEL_REPO,
+                "commit": "", "state": "ok" if ok else "corrupt",
+                "note": "Pinned 2024-07-17 export; check for updates to compare with upstream."}
+    remote = _hf_tree(_STT_MODEL_REPO, "")
+    if remote is None:
+        return {"name": "SenseVoice model", "version": _STT_MODEL_REPO,
+                "commit": "", "state": "unknown", "note": "Could not reach Hugging Face."}
+    rs = remote.get("model.int8.onnx")
+    if rs is not None and rs != local.stat().st_size:
+        return {"name": "SenseVoice model", "version": _STT_MODEL_REPO,
+                "commit": "", "state": "behind", "behind": 1,
+                "note": "Upstream model.int8.onnx size differs from the pinned export."}
+    return {"name": "SenseVoice model", "version": _STT_MODEL_REPO,
+            "commit": "", "state": "ok",
+            "note": "Upstream export is unchanged (frozen 2024-07-17)."}
+
+
+def _install_tts_model() -> str:
+    """Re-download only the GGUFs whose size differs from upstream."""
+    import urllib.request
+    d = _model_dir()
+    remote = _hf_tree(_TTS_MODEL_REPO, "gguf")
+    if remote is None:
+        return "TTS model update failed: could not reach Hugging Face"
+    changed = [f for f in _TTS_MODEL_FILES
+               if remote.get(f) is not None
+               and (not (d / f).is_file() or remote[f] != (d / f).stat().st_size)]
+    if not changed:
+        return "TTS model updated (already current)"
+    for name in changed:
+        tmp = _cache_dir() / name
+        url = f"https://huggingface.co/{_TTS_MODEL_REPO}/resolve/main/gguf/{name}"
+        try:
+            with urllib.request.urlopen(url, timeout=600) as resp, \
+                    open(tmp, "wb") as fh:
+                while True:
+                    chunk = resp.read(1 << 20)
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+            if tmp.stat().st_size != remote[name]:
+                tmp.unlink(missing_ok=True)
+                return f"TTS model update failed: {name} size mismatch after download"
+            tmp.replace(d / name)
+        except Exception as exc:  # noqa: BLE001
+            return f"TTS model update failed: {name}: {exc}"
+    return f"TTS model updated: {', '.join(changed)}"
+
+
+def _install_stt_model() -> str:
+    script = _PLUGIN_REPO / "scripts" / "setup_sensevoice.py"
+    if not script.is_file():
+        return "SenseVoice model update failed: setup script missing"
+    try:
+        res = subprocess.run([sys.executable, str(script)], capture_output=True,
+                             text=True, timeout=900,
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                             if os.name == "nt" else 0)
+    except Exception as exc:  # noqa: BLE001
+        return f"SenseVoice model update failed: {exc}"
+    if res.returncode == 0:
+        return "SenseVoice model updated"
+    return f"SenseVoice model update failed (exit {res.returncode})"
+
+
+def _plugin_settings() -> Dict[str, Any]:
+    """This plugin's settings subtree, or {} when config cannot be read."""
+    try:
+        from hermes_cli import config as _config
+        raw = _config.load_config() or {}
+        ent = ((raw.get("plugins") or {}).get("entries") or {}).get(_PLUGIN_ID) or {}
+        return ent.get("settings") or {}
+    except Exception:  # noqa: BLE001 - a version probe must never raise
+        return {}
+
+
+def _git_counts(repo: Path, fetch: bool = False) -> tuple[Optional[int], Optional[int]]:
+    """(behind, ahead) of HEAD vs its upstream, or (None, None) when unknown.
+
+    ``fetch`` pays for the upstream fetch first so the counts are real; without
+    it the numbers come from the last fetch, which may be stale. No upstream
+    tracking branch (``@{u}`` unset) also reads as unknown, not as zero.
+    """
+    if fetch:
+        _git(repo, "fetch", "--quiet", timeout=60.0)
+    def _count(spec: str) -> Optional[int]:
+        raw = _git(repo, "rev-list", "--count", spec)
+        try:
+            return int(raw) if raw is not None else None
+        except ValueError:
+            return None
+    return _count("HEAD..@{u}"), _count("@{u}..HEAD")
+
+
 def _engine_version(fetch: bool = False) -> Dict[str, Any]:
     """The engine layer: the build dir's git identity, plus its position against upstream.
 
     ``?fetch=1`` pays for the upstream fetch so the chip's behind-count is real; the default
-    poll stays local, like every other call on this route.
+    poll stays local, like every other call on this route. The checkout is the
+    Zyphra/ZONOS3-Mini repo the build dir belongs to — ``_git_root`` walks up
+    from ``servers/ggml/build-cuda`` to it.
     """
     folder = _runtime_dir()
     repo = _git_root(folder)
@@ -746,17 +1013,20 @@ def _engine_version(fetch: bool = False) -> Dict[str, Any]:
     if not commit:
         return {"name": "Engine", "version": "unknown", "commit": "", "state": "unknown",
                 "note": f"no git checkout at {folder}"}
-    state = "ok"
-    if _git(repo, "status", "--porcelain"):  # "" = clean; None means the probe itself failed
+    dirty = bool(_git(repo, "status", "--porcelain"))  # "" = clean; None = probe failed
+    behind, ahead = _git_counts(repo, fetch=fetch) if fetch else (None, None)
+    if behind is not None and behind > 0:
+        state = "behind"
+    elif dirty:
         state = "dirty"
+    else:
+        state = "ok"
     note = ""
-    if fetch:
-        _git(repo, "fetch", "--quiet", timeout=60.0)
-        behind = _git(repo, "rev-list", "--count", "HEAD..@{u}")
-        ahead = _git(repo, "rev-list", "--count", "@{u}..HEAD")
-        if behind is not None:
-            note = f"{behind} behind, {ahead or '0'} ahead of upstream"
+    if behind is not None:
+        note = f"{behind} behind, {ahead or 0} ahead of upstream"
     return {"name": "Engine", "version": commit, "commit": commit, "state": state,
+            "behind": behind, "ahead": ahead,
+            "update_script": "plugins/zonos3-tts/scripts/update_zonos3_engine.sh",
             "note": note or f"built from {repo}"}
 
 
@@ -775,30 +1045,103 @@ def _default_sensevoice_dir() -> Path:
     return owned
 
 
-def _sensevoice_version() -> Dict[str, Any]:
-    """The SenseVoice STT layer: which engine and which model files back it."""
-    engine, folder = "onnx", _default_sensevoice_dir()
-    settings: Dict[str, Any] = {}
+def _audiocpp_server_exe(settings: Dict[str, Any]) -> Path:
+    """The deployed audio.cpp server binary: explicit setting, else the stable deploy."""
+    if settings.get("audiocpp_server_exe"):
+        return Path(str(settings["audiocpp_server_exe"]))
+    return _hermes_home() / "models" / "audio_cpp_vulkan" / "audiocpp_server.exe"
+
+
+def _latest_release(repo: str) -> Optional[Dict[str, Any]]:
+    """Latest GitHub release of *repo* (tag + published date), None when offline."""
     try:
-        from hermes_cli import config as _config
-        raw = _config.load_config() or {}
-        ent = ((raw.get("plugins") or {}).get("entries") or {}).get(_PLUGIN_ID) or {}
-        settings = ent.get("settings") or {}
-        engine = str(settings.get("sensevoice_engine") or "onnx")
-        if settings.get("sensevoice_model_dir"):
-            folder = Path(str(settings["sensevoice_model_dir"]))
-        elif os.environ.get("SENSEVOICE_ONNX_DIR"):
-            folder = Path(os.environ["SENSEVOICE_ONNX_DIR"])
-    except Exception:  # noqa: BLE001 - a version probe must never raise
-        pass
-    models = sorted(path.name for path in folder.glob("*.onnx")) if folder.is_dir() else []
+        import urllib.request
+        req = urllib.request.Request(
+            f"https://api.github.com/repos/{repo}/releases/latest",
+            headers={"Accept": "application/vnd.github+json",
+                     "User-Agent": "hermes-zonos3-tts"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+        tag = str(data.get("tag_name") or "").lstrip("v")
+        return {"tag": tag, "published": str(data.get("published_at") or "")[:10]} if tag else None
+    except Exception:  # noqa: BLE001 - offline is not an error state for the chip
+        return None
+
+
+def _audiocpp_version(fetch: bool = False) -> Dict[str, Any]:
+    """The audio.cpp layer: the deployed server's self-reported build, vs upstream.
+
+    audio.cpp ships as a prebuilt release (``models/audio_cpp_vulkan/``), not a
+    checkout, so identity comes from ``--version`` (``audio.cpp 0.9.10-preview``
+    / ``git: 0e4a6bba 2026-12-28``) and ``?fetch=1`` compares that version
+    against the latest ``0xShug0/audio.cpp`` release tag. No fetch, no network:
+    the local build alone, like every other poll.
+    """
+    settings = _plugin_settings()
+    exe = _audiocpp_server_exe(settings)
+    version, commit = "", ""
+    if exe.is_file():
+        try:
+            out = subprocess.run([str(exe), "--version"], capture_output=True,
+                                 text=True, timeout=10,
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                                 if os.name == "nt" else 0)
+            lines = (out.stdout or "").splitlines()
+            if lines:
+                parts = lines[0].split()
+                if len(parts) > 1:
+                    version = parts[1]
+            for line in lines[1:]:
+                if line.lower().startswith("git:"):
+                    commit = line.split(":", 1)[1].strip().split()[0] if ":" in line else ""
+                    break
+        except Exception:  # noqa: BLE001 - a probe must never raise
+            pass
+    if not version:
+        return {"name": "audio.cpp", "version": "unknown", "commit": "", "state": "missing",
+                "behind": None, "ahead": None,
+                "note": f"no server binary at {exe}"}
+    item: Dict[str, Any] = {"name": "audio.cpp", "version": version, "commit": commit,
+                            "state": "ok", "behind": None, "ahead": None,
+                            "note": f"local build {version}"
+                                    + (f" (git {commit})" if commit else "")}
+    if fetch:
+        latest = _latest_release("0xShug0/audio.cpp")
+        if latest:
+            if latest["tag"] != version:
+                item.update(state="behind", behind=1, ahead=0,
+                            update_hint="Download the windows-x64-vulkan release from "
+                                        "https://github.com/0xShug0/audio.cpp/releases/latest "
+                                        "and extract it into models/audio_cpp_vulkan/.",
+                            note=f"latest release {latest['tag']}"
+                                 + (f" ({latest['published']})" if latest["published"] else "")
+                                 + f" — local {version}")
+            else:
+                item["note"] = f"on latest release {latest['tag']}"
+        else:
+            item["note"] += "; upstream check offline"
+    return item
+
+
+def _sensevoice_version(fetch: bool = False) -> Dict[str, Any]:
+    """The SenseVoice STT layer: which engine and which model files back it.
+
+    On the GPU/audio.cpp path the recogniser *is* audio.cpp, so the row reports
+    that layer's build (see ``_audiocpp_version``) instead of the ONNX files —
+    they are only the CPU fallback and would read as \"missing\".
+    """
+    engine, folder = "onnx", _default_sensevoice_dir()
+    settings = _plugin_settings()
+    engine = str(settings.get("sensevoice_engine") or "onnx")
+    if settings.get("sensevoice_model_dir"):
+        folder = Path(str(settings["sensevoice_model_dir"]))
+    elif os.environ.get("SENSEVOICE_ONNX_DIR"):
+        folder = Path(os.environ["SENSEVOICE_ONNX_DIR"])
     if str(settings.get("stt_device") or "cpu").lower() in ("gpu", "audiocpp"):
-        # The recogniser is an audio.cpp server, not a local ONNX file; the
-        # ONNX folder is only the CPU fallback and would read as "missing".
-        return {"name": "SenseVoice", "version": "audio.cpp", "commit": "",
-                "state": "ok",
-                "note": f"GPU path via {settings.get('audiocpp_url') or 'audio.cpp server'}"}
+        return _audiocpp_version(fetch=fetch)
+    models = sorted(path.name for path in folder.glob("*.onnx")) if folder.is_dir() else []
     return {"name": "SenseVoice", "version": engine, "commit": "", "state": "ok" if models else "missing",
+            "behind": None, "ahead": None,
             "note": ", ".join(models) if models else
                     f"no ONNX model in {folder} — run scripts/setup_sensevoice.py"}
 
@@ -825,8 +1168,210 @@ def versions(fetch: int = 0) -> Dict[str, Any]:
     payload: Dict[str, Any] = {"ok": True, "items": [
         _plugin_version(),
         _engine_version(fetch=bool(fetch)),
-        _sensevoice_version(),
+        _tts_model_version(fetch=bool(fetch)),
+        _sensevoice_version(fetch=bool(fetch)),
+        _stt_model_version(fetch=bool(fetch)),
     ]}
-    if not fetch:
-        _versions_cache.update(at=time.monotonic(), payload=payload)
+    # Cache the fetched answer too: the chip refetches after a check, and a
+    # fresh fetch must keep its behind-counts instead of reverting to a poll.
+    _versions_cache.update(at=time.monotonic(), payload=payload)
     return payload
+
+
+# ---------------------------------------------------------------------------
+# Install: POST /update starts one job in the background, GET /update-status
+# polls it. A build takes minutes, so the request must not block on it.
+
+_update_job: Dict[str, Any] = {"state": "idle", "which": "", "detail": "",
+                               "started": 0.0, "finished": 0.0}
+_update_lock = threading.Lock()
+
+
+def _set_job(**kw: Any) -> None:
+    with _update_lock:
+        _update_job.update(kw)
+
+
+def _cache_dir() -> Path:
+    d = _hermes_home() / "cache" / _PLUGIN_ID
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _wait_engine_down(timeout: float = 35.0) -> bool:
+    """Ask the agent half to unload, then wait until :1919 stops answering."""
+    try:
+        (_cache_dir() / "_unload_request.json").write_text(
+            json.dumps({"at": time.time()}), encoding="utf-8")
+    except Exception:  # noqa: BLE001
+        pass
+    import urllib.request
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:1919/v2/health", timeout=3):
+                pass
+        except Exception:  # noqa: BLE001 - down (or never up) is what we want
+            return True
+        time.sleep(1.0)
+    return False
+
+
+def _install_engine() -> str:
+    """git pull + rebuild via the script that already does it safely."""
+    if not _wait_engine_down():
+        return "engine still running after unload request — unload it from the chip first"
+    script = _PLUGIN_REPO / "scripts" / "update_zonos3_engine.sh"
+    bash = None
+    for cand in ("bash", r"C:\Program Files\Git\bin\bash.exe",
+                 r"C:\Program Files (x86)\Git\bin\bash.exe"):
+        found = subprocess.run(["where", cand], capture_output=True, text=True,
+                               timeout=10) if cand == "bash" else None
+        if cand == "bash":
+            if found and found.returncode == 0 and found.stdout.strip():
+                bash = found.stdout.strip().splitlines()[0]
+            break
+        if Path(cand).is_file():
+            bash = cand
+            break
+    if not bash:
+        return "bash not found (git-bash required)"
+    env = dict(os.environ)
+    env["HERMES_HOME"] = str(_hermes_home())
+    repo = _git_root(_runtime_dir())
+    if repo.is_dir():
+        env["ZONOS3_REPO"] = str(repo)
+    try:
+        res = subprocess.run([bash, str(script)], capture_output=True, text=True,
+                             timeout=1800, env=env,
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                             if os.name == "nt" else 0)
+    except Exception as exc:  # noqa: BLE001
+        return f"update script failed to run: {exc}"
+    tail = "\n".join((res.stdout or "").splitlines()[-6:])
+    if res.returncode == 0:
+        return "engine updated" + (f" — {tail.splitlines()[-1]}" if tail else "")
+    if res.returncode == 2:
+        return "engine updated (already up to date)"
+    return f"engine update failed (exit {res.returncode}); old binary kept. {tail}"
+
+
+def _install_audiocpp() -> str:
+    """Download the latest windows-x64-vulkan-portable zip and swap it in."""
+    import urllib.request
+    import zipfile
+    settings = _plugin_settings()
+    dest = _audiocpp_server_exe(settings).parent
+    dest.mkdir(parents=True, exist_ok=True)
+    # Stop a running server so the exe is not locked on Windows.
+    try:
+        (_cache_dir() / "_stt_unload_request.json").write_text(
+            json.dumps({"at": time.time()}), encoding="utf-8")
+    except Exception:  # noqa: BLE001
+        pass
+    time.sleep(2.0)
+    try:
+        req = urllib.request.Request(
+            "https://api.github.com/repos/0xShug0/audio.cpp/releases/latest",
+            headers={"Accept": "application/vnd.github+json",
+                     "User-Agent": "hermes-zonos3-tts"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            rel = json.loads(resp.read().decode("utf-8", "replace"))
+    except Exception as exc:  # noqa: BLE001
+        return f"could not reach GitHub: {exc}"
+    assets = rel.get("assets") or []
+    pick = None
+    for suffix in ("-bin-windows-x64-vulkan-portable.zip",
+                   "-bin-windows-x64-vulkan.zip"):
+        pick = next((a for a in assets if str(a.get("name") or "").endswith(suffix)), None)
+        if pick:
+            break
+    if not pick:
+        return "no windows-x64-vulkan asset in the latest release"
+    tmp = _cache_dir() / str(pick["name"])
+    try:
+        with urllib.request.urlopen(str(pick["browser_download_url"]), timeout=120) as resp, \
+                open(tmp, "wb") as fh:
+            while True:
+                chunk = resp.read(1 << 20)
+                if not chunk:
+                    break
+                fh.write(chunk)
+        with zipfile.ZipFile(tmp) as zf:
+            zf.extractall(_cache_dir() / "audiocpp_update")
+    except Exception as exc:  # noqa: BLE001
+        return f"download/extract failed: {exc}"
+    extracted = _cache_dir() / "audiocpp_update"
+    new_exe = next(extracted.rglob("audiocpp_server.exe"), None)
+    if not new_exe:
+        return "archive had no audiocpp_server.exe"
+    target = dest / "audiocpp_server.exe"
+    if target.is_file():
+        try:
+            target.replace(dest / "audiocpp_server.exe.prev")
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        for src in [new_exe, *extracted.rglob("*.dll")]:
+            try:
+                _copy_file(src, dest / src.name)
+            except Exception:  # noqa: BLE001 - one DLL failing is not fatal
+                pass
+    except Exception as exc:  # noqa: BLE001
+        return f"install failed: {exc}"
+    return f"audio.cpp updated to {str(rel.get('tag_name') or '').lstrip('v')}"
+
+
+def _copy_file(src: Path, dst: Path) -> None:
+    import shutil
+    shutil.copyfile(src, dst)
+
+
+def _run_update_job(which: str) -> None:
+    _set_job(state="running", which=which, detail="installing…",
+             started=time.time(), finished=0.0)
+    try:
+        if which == "engine":
+            detail = _install_engine()
+        elif which == "audiocpp":
+            detail = _install_audiocpp()
+        elif which == "tts-model":
+            detail = _install_tts_model()
+        elif which == "stt-model":
+            detail = _install_stt_model()
+        else:  # all
+            parts = [_install_engine(), _install_audiocpp(),
+                     _install_tts_model(), _install_stt_model()]
+            detail = " | ".join(parts)
+        parts = detail.split(" | ") if which == "all" else [detail]
+        ok = all(p.startswith(("engine updated", "audio.cpp updated",
+                               "TTS model updated", "SenseVoice model updated"))
+                 for p in parts)
+        _set_job(state="done" if ok else "failed", detail=detail,
+                 finished=time.time())
+    except Exception as exc:  # noqa: BLE001
+        _set_job(state="failed", detail=f"{exc}", finished=time.time())
+    finally:
+        _versions_cache.update(at=0.0, payload=None)
+
+
+@router.post("/update")
+def update(body: Dict[str, Any] | None = None) -> Dict[str, Any]:
+    which = str((body or {}).get("which") or "all")
+    if which not in ("engine", "audiocpp", "tts-model", "stt-model", "all"):
+        which = "all"
+    with _update_lock:
+        if _update_job["state"] == "running":
+            return {"ok": True, "state": "running", "which": _update_job["which"]}
+        # Claim the job under the lock before spawning, so two concurrent
+        # POSTs cannot both start a build/download.
+        _update_job.update(state="running", which=which, detail="installing…",
+                           started=time.time(), finished=0.0)
+    threading.Thread(target=_run_update_job, args=(which,), daemon=True).start()
+    return {"ok": True, "state": "running", "which": which}
+
+
+@router.get("/update-status")
+def update_status() -> Dict[str, Any]:
+    with _update_lock:
+        return {"ok": True, **_update_job}

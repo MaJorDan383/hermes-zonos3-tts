@@ -1673,8 +1673,61 @@ class EngineSupervisor:
             # a cold start mid-sentence. Refuse and say so.
             logger.info("zonos3-tts: manual unload refused while %s holds a lease", held)
             return False
-        logger.info("zonos3-tts: manual unload requested")
+        logger.info("zonos3-tts: manual unload requested (pid %s)", os.getpid())
         return self.stop_process()
+
+    _LOAD_REQUEST = "_load_request.json"
+
+    def request_load(self, reason: str = "manual") -> bool:
+        """Ask a host to load the engine. Safe to call from any process."""
+        try:
+            d = self._request_dir()
+            d.mkdir(parents=True, exist_ok=True)
+            target = d / self._LOAD_REQUEST
+            tmp = target.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps({"reason": reason, "requested_at": time.time()}),
+                           encoding="utf-8")
+            os.replace(tmp, target)
+            return True
+        except Exception as exc:  # noqa: BLE001 - a UI request must not raise
+            logger.warning("zonos3-tts: could not write load request: %s", exc)
+            return False
+
+    def _take_load_request(self) -> bool:
+        path = self._request_dir() / self._LOAD_REQUEST
+        try:
+            claim = path.with_suffix(".claimed")
+            os.replace(path, claim)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return False
+        try:
+            claim.unlink()
+        except OSError:
+            pass
+        return True
+
+    def poll_load_request(self) -> bool:
+        """Act on a pending manual load. Returns True when one was honoured.
+
+        No lease is taken: the load is a plain warm-up, so the idle timer still
+        applies once the engine is resident and unheld (arm_if_orphaned).
+        """
+        if not self._take_load_request():
+            return False
+        if self.is_up():
+            return True
+        logger.info("zonos3-tts: manual load requested (pid %s)", os.getpid())
+        try:
+            self.ensure_up()
+        except Exception as exc:  # noqa: BLE001 - reported via state, never raised
+            with self._lock:
+                self.state = "error"
+                self.last_error = str(exc)
+            logger.warning("zonos3-tts: manual load failed: %s", exc)
+            return False
+        return True
 
     def _owner_file(self) -> Path:
         """Where the engine's owning pid is recorded (one engine per home)."""
@@ -1858,6 +1911,13 @@ class EngineSupervisor:
         pid = data.get("engine_pid")
         if isinstance(pid, int) and pid > 0 and _pid_running(pid):
             return pid
+        # The owner record is a fossil once the engine is restarted by hand
+        # (or adopted by another host): trust the process table over it, or a
+        # live engine reads as pid 0 and every liveness check lies. The table
+        # is proof on its own — _pid_running can miss an elevated engine
+        # from a restricted host token.
+        for cand, _parent in _engine_processes():
+            return cand
         return 0
 
     def _stop_orphan_engine(self) -> bool:
@@ -1917,16 +1977,53 @@ class EngineSupervisor:
                             "zonos3-tts: not stopping engine pid %d — a peer is "
                             "using it", pid)
                         continue
+                    killed = False
                     try:
-                        subprocess.run(
+                        res = subprocess.run(
                             ["taskkill", "/F", "/PID", str(pid)],
                             capture_output=True, text=True, timeout=20,
                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                             stdin=subprocess.DEVNULL)
+                        killed = res.returncode == 0
+                    except Exception:  # noqa: BLE001
+                        pass
+                    if not killed:
+                        # The engine can be elevated (started by an admin host)
+                        # while this process is not: taskkill then exits with
+                        # "Access is denied" but the log still claimed success
+                        # and the engine stayed resident. Escalate via runas
+                        # (one UAC prompt, hidden window) and trust the
+                        # returncode, not the attempt.
+                        try:
+                            import ctypes
+                            r = ctypes.windll.shell32.ShellExecuteW(
+                                None, "runas", "taskkill",
+                                f"/F /PID {pid}", None, 0)
+                            killed = r > 32
+                        except Exception:  # noqa: BLE001
+                            pass
+                    if killed:
+                        # ShellExecuteW only proves the elevated taskkill
+                        # LAUNCHED (UAC prompt may still be pending); verify
+                        # the pid actually exited before claiming success.
+                        # Ground truth is the process table (Toolhelp32,
+                        # session/integrity independent) plus the health
+                        # probe — _pid_running alone misses an elevated
+                        # engine from a restricted host token.
+                        deadline = time.time() + 10.0
+                        while time.time() < deadline:
+                            if (not any(p == pid for p, _ in _engine_processes(name))
+                                    and not self.is_up()):
+                                break
+                            time.sleep(0.3)
+                        killed = (not any(p == pid for p, _ in _engine_processes(name))
+                                  and not self.is_up())
+                    if killed:
                         logger.info("zonos3-tts: stopped orphan engine pid %d", pid)
                         stopped = True
-                    except Exception as exc:  # noqa: BLE001
-                        logger.warning("zonos3-tts: could not stop orphan pid %d: %s", pid, exc)
+                    else:
+                        logger.warning(
+                            "zonos3-tts: could not stop orphan pid %d (still resident)", pid)
             else:
                 # POSIX: anchor the escaped executable path at argv[0]. A bare
                 # basename can match unrelated shells, build tools, or another
@@ -1995,8 +2092,9 @@ class EngineSupervisor:
             # it, which nothing would ever correct.
             self.state = "unloading"
         self._notify()
-        exited = proc is None or proc.poll() is not None
-        if proc is not None and proc.poll() is None:
+        child_live = proc is not None and proc.poll() is None
+        exited = not child_live
+        if child_live:
             try:
                 proc.terminate()
                 proc.wait(timeout=15)
@@ -2008,27 +2106,21 @@ class EngineSupervisor:
                     exited = True
                 except Exception:  # noqa: BLE001
                     pass
-        # A server started outside this object (or an orphan) still holds VRAM,
-        # and only a probe can tell us whether it is really gone. The socket can
-        # answer for a moment after the process exits, so poll rather than
-        # reading once — a single look reported "still warm" for a server that
-        # was already dead, and nothing re-checked afterwards.
-        if proc is None:
-            # No child handle: the engine was adopted over the socket (started by
-            # a previous process, or by hand). `exited` is trivially True here,
-            # but the engine is still resident, so the loop below would conclude
-            # `down = True and not still_up` = False and report "still warm"
-            # forever — a manual unload that silently never unloads. Find and stop
-            # the actual process instead.
-            exited = self._stop_orphan_engine()
+        if not child_live:
+            # No live child handle (never spawned, or the handle is stale):
+            # the running engine is adopted/orphaned and only an image-name
+            # kill reaches it. A dead handle used to skip this entirely, so a
+            # manual unload marked 'unloading' and then read warm again with
+            # the engine still resident.
+            exited = self._stop_orphan_engine() or exited
             if exited:
                 time.sleep(0.3)
         deadline = time.time() + 10.0
         while time.time() < deadline:
-            if not self.is_up():
+            if not self.is_up() and not self._engine_pid():
                 break
             time.sleep(0.2)
-        still_up = self.is_up()
+        still_up = self.is_up() or bool(self._engine_pid())
         # The child's own exit is the strongest evidence; the probe covers the
         # orphan case only. Reading the probe alone left a window where the
         # socket had closed but the state still said "warm".
@@ -3260,6 +3352,34 @@ def _live_setting_fn(ctx):
     return _read
 
 
+def _live_stt_device_fn(ctx):
+    """Re-read ``(stt_device, audiocpp_url)`` with a 1 s cache.
+
+    Same rationale as the voice reader: the chip switch is a user action and
+    must apply to the next utterance, not to the next restart. The heartbeat
+    calls this each second and hands a change to ``detector.refresh_device``.
+    """
+    cache: dict[str, tuple[tuple[str, Optional[str]], float]] = {}
+    lock = threading.Lock()
+    ttl = 1.0
+
+    def _read() -> tuple[str, Optional[str]]:
+        now = time.time()
+        with lock:
+            hit = cache.get("v")
+            if hit and (now - hit[1]) < ttl:
+                return hit[0]
+        try:
+            device = str(_setting(ctx, "stt_device", "cpu") or "cpu").strip().lower()
+            url = str(_setting(ctx, "audiocpp_url", "") or "").strip().rstrip("/") or None
+        except Exception:  # noqa: BLE001 - settings must never break STT
+            device, url = "cpu", None
+        with lock:
+            cache["v"] = ((device, url), now)
+        return device, url
+    return _read
+
+
 # --------------------------------------------------------------------------- registration
 
 
@@ -3424,7 +3544,11 @@ def register(ctx) -> None:  # noqa: ANN001 - host-provided plugin context
             # intermittent. Delay a little so plugin registration itself is not
             # competing with the gateway's startup work.
             if _bool_setting(ctx, "stt_preload", True):
-                detector.preload(delay=1.5)
+                # CPU/ONNX only: the audio.cpp (GPU) server must not autoload
+                # at registration -- it starts on first use instead, so an idle
+                # gateway holds no VRAM for the recogniser.
+                if not _ac_url:
+                    detector.preload(delay=1.5)
                 # Also force plugin discovery in the background. The host's STT
                 # dispatch calls `_ensure_plugins_discovered()` on the first
                 # transcription, and that pass costs 2.9-3.0 s measured — the
@@ -3529,7 +3653,23 @@ def register(ctx) -> None:  # noqa: ANN001 - host-provided plugin context
         while not stop.wait(1.0):
             tick += 1
             try:
-                if sup.poll_unload_request():
+                # A chip GPU/CPU switch only rewrites config.yaml; apply it to
+                # the live detector (and republish) instead of waiting for a
+                # restart. refresh_device no-ops when nothing changed.
+                device_changed = False
+                if detector is not None:
+                    try:
+                        device_changed = detector.refresh_device(
+                            *_live_stt_device_fn(ctx)())
+                    except Exception:  # noqa: BLE001 - a bad switch must not kill the tick
+                        pass
+                stt_req = any((Path(os.environ.get("HERMES_HOME")
+                                or (Path.home() / ".hermes"))
+                           / "cache" / "zonos3-tts" / name).is_file()
+                              for name in ("_stt_unload_request.json",
+                                           "_stt_load_request.json"))
+                if device_changed or sup.poll_unload_request() \
+                        or sup.poll_load_request() or stt_req:
                     publisher.publish(sup)
                     tick = 0
                 # Self-heal: a resident engine with no lease and no timer would
@@ -3642,6 +3782,34 @@ class _StatePublisher:
         # the voice engine: the recogniser is CPU/RAM, the engine is GPU/VRAM.
         self.stt = stt
 
+    def _take_stt_load(self, out_dir: Path) -> None:
+        """Honour a queued STT-load request, if one is waiting.
+
+        Mirror of :meth:`_take_stt_unload`: claim-by-rename, then
+        ``load_now()`` — preload plus the shared idle timer, no lease taken.
+        """
+        if self.stt is None:
+            return
+        path = out_dir / "_stt_load_request.json"
+        try:
+            claim = path.with_suffix(".claimed")
+            os.replace(path, claim)
+        except FileNotFoundError:
+            return
+        except OSError:
+            return
+        try:
+            claim.unlink()
+        except OSError:
+            pass
+        load = getattr(self.stt, "load_now", None)
+        if callable(load):
+            try:
+                logger.info("zonos3-tts: STT load request honoured (started=%s)",
+                            bool(load()))
+            except Exception as exc:  # noqa: BLE001 - telemetry path
+                logger.warning("zonos3-tts: STT load failed: %s", exc)
+
     def _take_stt_unload(self, out_dir: Path) -> None:
         """Honour a queued STT-unload request, if one is waiting.
 
@@ -3676,8 +3844,10 @@ class _StatePublisher:
             home = Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes"))
             out_dir = home / "cache" / "zonos3-tts"
             out_dir.mkdir(parents=True, exist_ok=True)
-            # Consume a queued STT-unload request before snapshotting, so the
-            # published `stt.loaded` already reflects the result of a chip click.
+            # Consume queued STT load/unload requests before snapshotting, so
+            # the published `stt.loaded` already reflects the result of a chip
+            # click. Load first: an unload queued after it wins.
+            self._take_stt_load(out_dir)
             self._take_stt_unload(out_dir)
             payload = {
                 **self.sup.snapshot(),
