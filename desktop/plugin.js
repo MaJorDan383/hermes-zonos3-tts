@@ -613,10 +613,7 @@ function ZonosChip({ ctx }) {
             ? jsx('div', { className: NOTE, children: `No agent reporting: ${state.reason}` })
             : null,
           offline ? jsx(DropdownMenuSeparator, {}) : null,
-          jsx('div', { className: MENU_LABEL, children: 'Voice' }),
-          jsx(VoicePicker, { ctx, status: state }),
-          jsx(DropdownMenuSeparator, {}),
-          jsx('div', { className: MENU_LABEL, children: 'Web UIs' }),
+          jsx('div', { className: MENU_LABEL, children: "WEB UI's" }),
           jsx(DropdownMenuItem, {
             disabled: !zonosUrl,
             title: zonosUrl || undefined,
@@ -724,21 +721,8 @@ function ZonosChip({ ctx }) {
             ? jsx('div', { className: NOTE, children: updateDetail })
             : null,
           jsx(DropdownMenuSeparator, {}),
-          jsx('div', { className: MENU_LABEL, children: 'ZONOS3 TTS Model' }),
-          jsx(ToggleRow, {
-            icon: warm ? 'debug-stop' : 'play',
-            label: warm ? 'Unload model' : 'Load model',
-            value: warm,
-            disabled: !state.ok || busyUnload || busyLoad
-              || Boolean(state.ok && state.tts_leased),
-            onChange: (next) => { if (next) { loadModel() } else { unload() } },
-            title: warm
-              ? 'Unload the ZONOS3 engine now, freeing weights, KV cache and CUDA context. The engine warms again on the next utterance.'
-              : 'Load the ZONOS3 engine now (no lease taken — the idle-unload window still applies).'
-          }),
-          unloadError
-            ? jsx('div', { className: NOTE, children: unloadError })
-            : null,
+          jsx('div', { className: MENU_LABEL, children: 'Voice' }),
+          jsx(VoicePicker, { ctx, status: state }),
           jsx(DropdownMenuSeparator, {}),
           jsx('div', { className: MENU_LABEL, children: 'SenseVoice STT Model' }),
           jsx(ToggleRow, {
@@ -781,6 +765,22 @@ function ZonosChip({ ctx }) {
             : state.stt_leased
               ? jsx('div', { className: NOTE, children: 'A recording surface holds the recogniser.' })
               : null,
+          jsx(DropdownMenuSeparator, {}),
+          jsx('div', { className: MENU_LABEL, children: 'ZONOS3 TTS Model' }),
+          jsx(ToggleRow, {
+            icon: warm ? 'debug-stop' : 'play',
+            label: warm ? 'Unload model' : 'Load model',
+            value: warm,
+            disabled: !state.ok || busyUnload || busyLoad
+              || Boolean(state.ok && state.tts_leased),
+            onChange: (next) => { if (next) { loadModel() } else { unload() } },
+            title: warm
+              ? 'Unload the ZONOS3 engine now, freeing weights, KV cache and CUDA context. The engine warms again on the next utterance.'
+              : 'Load the ZONOS3 engine now (no lease taken — the idle-unload window still applies).'
+          }),
+          unloadError
+            ? jsx('div', { className: NOTE, children: unloadError })
+            : null,
           jsx(DropdownMenuSeparator, {}),
           jsx('div', { className: MENU_LABEL, children: 'Unload after idle' }),
           jsx(PillRow, {
