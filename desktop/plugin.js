@@ -388,6 +388,29 @@ function ZonosChip({ ctx }) {
     refetchInterval: 300000
   })
 
+  // Automatic update check, once a day (persisted across window loads).
+  // Plain polls use the backend's cache; a fetch=1 pass re-pays for
+  // git fetch / GitHub API / Hugging Face, so run it at most every 24 h.
+  useEffect(() => {
+    const DAY_MS = 24 * 60 * 60 * 1000
+    const KEY = 'zonos3-versions-last-fetch'
+    const autoCheck = () => {
+      let last = 0
+      try { last = Number(localStorage.getItem(KEY) || 0) } catch { last = 0 }
+      if (Date.now() - last < DAY_MS) return
+      ctx
+        .rest('/versions?fetch=1', { timeoutMs: 60000 })
+        .then(() => {
+          try { localStorage.setItem(KEY, String(Date.now())) } catch { /* ignore */ }
+          versions.refetch()
+        })
+        .catch(() => { /* keep the cached answer; try again next tick */ })
+    }
+    autoCheck()
+    const timer = setInterval(autoCheck, 15 * 60 * 1000)
+    return () => clearInterval(timer)
+  }, [])
+
   // Clear a stale refusal as soon as the engine state changes.
   useEffect(() => {
     setError('')
@@ -681,7 +704,9 @@ function ZonosChip({ ctx }) {
                   spinning: Boolean(updating),
                   className: 'mr-2 text-xs'
                 }),
-                updating ? 'Updating…' : `Update ${behindItems.length === 1 ? behindItems[0].name : 'all'}`
+                updating
+                  ? `Update ${behindItems.length === 1 ? behindItems[0].name : 'all'}`
+                  : 'Update Available'
               ]
             })
             : jsx(DropdownMenuItem, {
@@ -691,7 +716,10 @@ function ZonosChip({ ctx }) {
                 setChecking(true)
                 ctx
                   .rest('/versions?fetch=1', { timeoutMs: 60000 })
-                  .then(() => versions.refetch())
+                  .then(() => {
+                    try { localStorage.setItem('zonos3-versions-last-fetch', String(Date.now())) } catch { /* ignore */ }
+                    versions.refetch()
+                  })
                   .catch(() => {})
                   .finally(() => setChecking(false))
               },
