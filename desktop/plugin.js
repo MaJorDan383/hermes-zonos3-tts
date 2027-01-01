@@ -246,13 +246,13 @@ function VoicePicker({ ctx, status }) {
  * grey highlight (border + tint + weight) — no orange — so the active
  * period/device reads at a glance without a separate readout.
  */
-function ToggleRow({ icon, label, value, onChange, title, disabled, beige }) {
+function ToggleRow({ icon, label, value, onChange, title, disabled, beige, purple }) {
   // Load/Unload control as a full-width pill button in the Unsloth popup's
   // pill shape/size (radius 999, 2px 8px, 11px, weight 600). Grey tones by
-  // default; with `beige`, the loaded state gets a very subtle beige tint.
+  // default; `beige` / `purple` give the loaded state a very subtle tint.
   // Icon + label carry the state (Load model / Unload model).
   const on = value !== false
-  const loadedBeige = Boolean(beige && on)
+  const tint = on && beige ? 'beige' : on && purple ? 'purple' : null
   return jsx('div', {
     title: title || label,
     onPointerDown: (e) => { e.stopPropagation() },
@@ -267,12 +267,16 @@ function ToggleRow({ icon, label, value, onChange, title, disabled, beige }) {
         display: 'flex', alignItems: 'center', gap: 6, width: '100%',
         padding: '2px 8px', borderRadius: 999, fontSize: 11, fontWeight: 600,
         cursor: 'pointer', font: 'inherit', color: 'inherit',
-        border: loadedBeige
+        border: tint === 'beige'
           ? '1px solid rgba(196,176,138,0.45)'
-          : '1px solid rgba(127,127,127,0.35)',
-        background: loadedBeige
+          : tint === 'purple'
+            ? '1px solid rgba(167,139,250,0.45)'
+            : '1px solid rgba(127,127,127,0.35)',
+        background: tint === 'beige'
           ? 'rgba(222,208,180,0.18)'
-          : 'rgba(127,127,127,0.07)'
+          : tint === 'purple'
+            ? 'rgba(167,139,250,0.16)'
+            : 'rgba(127,127,127,0.07)'
       },
       children: [
         jsx(Codicon, { name: icon, className: 'text-xs' }),
@@ -727,6 +731,7 @@ function ZonosChip({ ctx }) {
             icon: sttLoaded ? 'debug-stop' : 'play',
             label: sttLoaded ? 'Unload model' : 'Load model',
             value: sttLoaded,
+            purple: true,
             disabled: !state.ok || !state.stt || busyStt || busySttLoad
               || Boolean(state.stt_leased),
             onChange: (next) => { if (next) { loadStt() } else { unloadStt() } },
