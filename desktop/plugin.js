@@ -247,8 +247,8 @@ function VoicePicker({ ctx, status }) {
  * period/device reads at a glance without a separate readout.
  */
 function ToggleRow({ icon, label, value, onChange, title, disabled }) {
-  // Settings-only row (Basalt/Unsloth chip style): whole row is a menu item,
-  // click-to-apply. The On / muted Off capsule is the readout.
+  // Load/Unload row: whole row is a menu item, click-to-apply. The icon and
+  // label (Load model / Unload model) carry the state — no On/Off readout.
   const on = value !== false
   return jsx(DropdownMenuItem, {
     title: title || label,
@@ -256,16 +256,7 @@ function ToggleRow({ icon, label, value, onChange, title, disabled }) {
     onSelect: () => { if (!disabled) onChange(!on) },
     children: [
       jsx(Codicon, { name: icon, className: 'mr-2 text-xs' }),
-      jsx('span', { className: 'font-medium', children: label }),
-      jsx('span', {
-        style: {
-          marginLeft: 8, padding: '2px 8px', borderRadius: 999, fontSize: 11,
-          fontWeight: 600, color: on ? '#fbbf24' : undefined,
-          background: on ? 'rgba(251,146,60,0.12)' : 'rgba(127,127,127,0.10)',
-          border: on ? '1px solid rgba(251,146,60,0.42)' : '1px solid rgba(127,127,127,0.25)'
-        },
-        children: on ? 'On' : 'Off'
-      })
+      jsx('span', { className: 'font-medium', children: label })
     ]
   })
 }
