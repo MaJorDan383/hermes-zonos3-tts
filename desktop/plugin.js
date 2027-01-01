@@ -724,7 +724,7 @@ function ZonosChip({ ctx }) {
           jsx('div', { className: MENU_LABEL, children: 'Voice' }),
           jsx(VoicePicker, { ctx, status: state }),
           jsx(DropdownMenuSeparator, {}),
-          jsx('div', { className: MENU_LABEL, children: 'SenseVoice STT Model' }),
+          jsx('div', { className: MENU_LABEL, children: 'SenseVoice STT' }),
           jsx(ToggleRow, {
             icon: sttLoaded ? 'debug-stop' : 'play',
             label: sttLoaded ? 'Unload model' : 'Load model',
@@ -766,7 +766,7 @@ function ZonosChip({ ctx }) {
               ? jsx('div', { className: NOTE, children: 'A recording surface holds the recogniser.' })
               : null,
           jsx(DropdownMenuSeparator, {}),
-          jsx('div', { className: MENU_LABEL, children: 'ZONOS3 TTS Model' }),
+          jsx('div', { className: MENU_LABEL, children: 'ZONOS3 TTS' }),
           jsx(ToggleRow, {
             icon: warm ? 'debug-stop' : 'play',
             label: warm ? 'Unload model' : 'Load model',
