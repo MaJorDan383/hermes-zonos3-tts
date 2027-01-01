@@ -712,18 +712,6 @@ function ZonosChip({ ctx }) {
           jsx(VoicePicker, { ctx, status: state }),
           jsx(DropdownMenuSeparator, {}),
           jsx('div', { className: MENU_LABEL, children: 'SenseVoice STT' }),
-          jsx(ToggleRow, {
-            icon: sttLoaded ? 'debug-stop' : 'play',
-            label: sttLoaded ? 'Unload model' : 'Load model',
-            value: sttLoaded,
-            purple: true,
-            disabled: !state.ok || !state.stt || busyStt || busySttLoad
-              || Boolean(state.stt_leased),
-            onChange: (next) => { if (next) { loadStt() } else { unloadStt() } },
-            title: sttLoaded
-              ? 'Unload the SenseVoice recogniser now, freeing its RAM (and the audio.cpp server on GPU). It warms again on the next utterance.'
-              : 'Load the SenseVoice recogniser now (no lease taken — the idle-unload window still applies).'
-          }),
           jsx(PillRow, {
             icon: 'vm',
             label: 'SenseVoice device',
@@ -743,6 +731,18 @@ function ZonosChip({ ctx }) {
             },
             disabled: !state.stt || Boolean(state.stt_leased),
             title: 'GPU runs SenseVoice on the audio.cpp server; CPU uses the local ONNX model. Switching applies immediately.'
+          }),
+          jsx(ToggleRow, {
+            icon: sttLoaded ? 'debug-stop' : 'play',
+            label: sttLoaded ? 'Unload model' : 'Load model',
+            value: sttLoaded,
+            purple: true,
+            disabled: !state.ok || !state.stt || busyStt || busySttLoad
+              || Boolean(state.stt_leased),
+            onChange: (next) => { if (next) { loadStt() } else { unloadStt() } },
+            title: sttLoaded
+              ? 'Unload the SenseVoice recogniser now, freeing its RAM (and the audio.cpp server on GPU). It warms again on the next utterance.'
+              : 'Load the SenseVoice recogniser now (no lease taken — the idle-unload window still applies).'
           }),
           sttError
             ? jsx('div', { className: NOTE, children: sttError })
