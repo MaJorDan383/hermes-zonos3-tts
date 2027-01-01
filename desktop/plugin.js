@@ -645,6 +645,9 @@ function ZonosChip({ ctx }) {
           jsx('div', { className: MENU_LABEL, children: 'Versions' }),
           // Plugin itself auto-updates via Hermes — only the TTS/STT engines
           // and models belong here.
+          // One compact row per TTS/STT engine or model. The row's `title`
+          // carries the backend note; a behind row marks itself with the
+          // warning arrow, and the action button below names what it installs.
           ...((versions.data && versions.data.items) || [])
             .filter((it) => it.name !== 'Plugin')
             .map((it) =>
@@ -664,24 +667,6 @@ function ZonosChip({ ctx }) {
               ]
             })
           ),
-          ...((versions.data && versions.data.items) || [])
-            .filter((it) => it.state === 'behind')
-            .map((it) =>
-              jsx('div', {
-                key: 'behind-' + it.name,
-                className: NOTE,
-                children: it.name
-                  + (it.behind ? ` is ${it.behind} commit(s) behind` : ' is behind')
-                  + (it.update_script
-                    ? `. Run: bash ~/.hermes/${it.update_script} (Windows: ~/AppData/Local/hermes)`
-                    : it.update_hint ? `. ${it.update_hint}` : '.')
-              })),
-          behindItems.length === 0
-            ? jsx('div', {
-              className: NOTE,
-              children: 'SenseVoice has no upstream ONNX to pull; its export is frozen.'
-            })
-            : null,
           behindItems.length > 0 && !checking
             ? jsx(DropdownMenuItem, {
               disabled: Boolean(updating),
