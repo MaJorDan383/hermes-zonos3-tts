@@ -374,6 +374,7 @@ function ZonosChip({ ctx }) {
   const [busySttLoad, setBusySttLoad] = useState(false)
   const [sttError, setSttError] = useState('')
   const [checking, setChecking] = useState(false)
+  const [justChecked, setJustChecked] = useState(false)
   const [updating, setUpdating] = useState(false)
   const [updateDetail, setUpdateDetail] = useState('')
   // Optimistic GPU/CPU highlight: the pill flips on click, not on the next
@@ -467,6 +468,7 @@ function ZonosChip({ ctx }) {
           .then((s) => {
             if (s && s.state === 'running') { setTimeout(poll, 2000); return }
             setUpdating(false)
+            setJustChecked(true)
             setUpdateDetail((s && s.detail) || '')
             versions.refetch()
             status.refetch()
@@ -718,18 +720,21 @@ function ZonosChip({ ctx }) {
                   .rest('/versions?fetch=1', { timeoutMs: 60000 })
                   .then(() => {
                     try { localStorage.setItem('zonos3-versions-last-fetch', String(Date.now())) } catch { /* ignore */ }
+                    setJustChecked(true)
                     versions.refetch()
                   })
-                  .catch(() => {})
+                  .catch(() => { setJustChecked(false) })
                   .finally(() => setChecking(false))
               },
               children: [
                 jsx(Codicon, {
-                  name: checking ? 'sync' : 'refresh',
+                  name: checking ? 'sync' : justChecked && behindItems.length === 0 ? 'check' : 'refresh',
                   spinning: Boolean(checking),
                   className: 'mr-2 text-xs'
                 }),
-                checking ? 'Checking…' : 'Check for updates'
+                checking ? 'Checking…'
+                  : justChecked && behindItems.length === 0 ? 'Up to date'
+                  : 'Check for updates'
               ]
             }),
           updateDetail
