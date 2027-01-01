@@ -247,17 +247,32 @@ function VoicePicker({ ctx, status }) {
  * period/device reads at a glance without a separate readout.
  */
 function ToggleRow({ icon, label, value, onChange, title, disabled }) {
-  // Load/Unload row: whole row is a menu item, click-to-apply. The icon and
-  // label (Load model / Unload model) carry the state — no On/Off readout.
+  // Load/Unload control as a full-width pill button in the Unsloth popup's
+  // pill shape/size (radius 999, 2px 8px, 11px, weight 600) — grey tones, not
+  // Unsloth's accent. Icon + label carry the state (Load model / Unload model).
   const on = value !== false
-  return jsx(DropdownMenuItem, {
+  return jsx('div', {
     title: title || label,
-    disabled: Boolean(disabled),
-    onSelect: () => { if (!disabled) onChange(!on) },
-    children: [
-      jsx(Codicon, { name: icon, className: 'mr-2 text-xs' }),
-      jsx('span', { className: 'font-medium', children: label })
-    ]
+    onPointerDown: (e) => { e.stopPropagation() },
+    style: {
+      padding: '2px 8px',
+      opacity: disabled ? 0.55 : 1, pointerEvents: disabled ? 'none' : 'auto'
+    },
+    children: jsx('button', {
+      type: 'button',
+      onClick: (e) => { e.stopPropagation(); e.preventDefault(); if (!disabled) onChange(!on) },
+      style: {
+        display: 'flex', alignItems: 'center', gap: 6, width: '100%',
+        padding: '2px 8px', borderRadius: 999, fontSize: 11, fontWeight: 600,
+        cursor: 'pointer', font: 'inherit', color: 'inherit',
+        border: '1px solid rgba(127,127,127,0.35)',
+        background: 'rgba(127,127,127,0.07)'
+      },
+      children: [
+        jsx(Codicon, { name: icon, className: 'text-xs' }),
+        jsx('span', { children: label })
+      ]
+    })
   })
 }
 
