@@ -307,8 +307,8 @@ function PillRow({ icon, label, value, options, onChange, disabled, title }) {
     },
     onPointerDown: (e) => { e.stopPropagation() },
     children: [
-      jsx(Codicon, { key: 'ic', name: icon, className: 'shrink-0 text-xs' }),
-      jsx('span', { key: 'lb', style: { opacity: 0.85 }, children: label }),
+      icon ? jsx(Codicon, { key: 'ic', name: icon, className: 'shrink-0 text-xs' }) : null,
+      label ? jsx('span', { key: 'lb', style: { opacity: 0.85 }, children: label }) : null,
       jsx('span', {
         key: 'pills',
         style: { display: 'flex', gap: 4 },
@@ -458,13 +458,6 @@ function ZonosChip({ ctx }) {
   const zonosUrl = state.ok ? (state.endpoint || '') : ''
   const sttInfo = (state.ok && state.stt) || {}
   const sttUrl = sttInfo.audiocpp_endpoint || ''
-  const webUiNote = !state.ok
-    ? 'Waiting for the agent half.'
-    : sttUrl
-      ? `Studio ${zonosUrl} · SenseVoice ${sttUrl}`
-      : zonosUrl
-        ? `Studio ${zonosUrl} — the SenseVoice WebUI needs the audio.cpp STT backend.`
-        : 'No web UI endpoint is configured.'
 
   const openUrl = (url) => {
     if (!url) return
@@ -638,7 +631,6 @@ function ZonosChip({ ctx }) {
               'Open SenseVoice Web UI'
             ]
           }),
-          jsx('div', { className: NOTE, children: webUiNote }),
           jsx(DropdownMenuSeparator, {}),
           jsx('div', { className: MENU_LABEL, children: 'Versions' }),
           // Plugin itself auto-updates via Hermes — only the TTS/STT engines
@@ -766,6 +758,20 @@ function ZonosChip({ ctx }) {
               ? jsx('div', { className: NOTE, children: 'A recording surface holds the recogniser.' })
               : null,
           jsx(DropdownMenuSeparator, {}),
+          jsx('div', { className: MENU_LABEL, children: 'Idle Unload After' }),
+          jsx(PillRow, {
+            icon: null,
+            label: '',
+            value: current === undefined ? '' : String(current),
+            options: WINDOWS.map((w) => ({
+              value: String(w.seconds),
+              label: `${w.minutes}m`
+            })),
+            onChange: (v) => save({ unload_after_seconds: Number(v) }),
+            disabled: !state.ok,
+            title: 'Idle auto-unload: the engine releases VRAM after this many minutes without an utterance. Applies to the next idle release (the agent re-reads this window within ~2 s).'
+          }),
+          jsx(DropdownMenuSeparator, {}),
           jsx('div', { className: MENU_LABEL, children: 'ZONOS3 TTS' }),
           jsx(ToggleRow, {
             icon: warm ? 'debug-stop' : 'play',
@@ -781,20 +787,6 @@ function ZonosChip({ ctx }) {
           unloadError
             ? jsx('div', { className: NOTE, children: unloadError })
             : null,
-          jsx(DropdownMenuSeparator, {}),
-          jsx('div', { className: MENU_LABEL, children: 'Unload after idle' }),
-          jsx(PillRow, {
-            icon: 'check',
-            label: 'Idle unload',
-            value: current === undefined ? '' : String(current),
-            options: WINDOWS.map((w) => ({
-              value: String(w.seconds),
-              label: `${w.minutes}m`
-            })),
-            onChange: (v) => save({ unload_after_seconds: Number(v) }),
-            disabled: !state.ok,
-            title: 'Idle auto-unload: the engine releases VRAM after this many minutes without an utterance. Applies to the next idle release (the agent re-reads this window within ~2 s).'
-          })
         ]
       })
     ]
