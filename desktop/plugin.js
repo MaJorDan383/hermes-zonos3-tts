@@ -739,10 +739,6 @@ function ZonosChip({ ctx }) {
               ? 'Unload the SenseVoice recogniser now, freeing its RAM (and the audio.cpp server on GPU). It warms again on the next utterance.'
               : 'Load the SenseVoice recogniser now (no lease taken — the idle-unload window still applies).'
           }),
-          jsx('div', {
-            className: NOTE,
-            children: (deviceOverride || (state.stt && state.stt.backend === 'audiocpp' ? 'audiocpp' : 'cpu')) === 'audiocpp' ? 'Free VRAM' : 'Free RAM'
-          }),
           jsx(PillRow, {
             icon: 'vm',
             label: 'SenseVoice device',
