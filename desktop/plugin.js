@@ -681,7 +681,7 @@ function ZonosChip({ ctx }) {
               className: 'flex items-baseline gap-1.5 px-2 text-[0.6875rem]',
               title: it.note || undefined,
               children: [
-                jsx('span', { className: 'w-16 shrink-0 text-muted-foreground', children: it.name }),
+                jsx('span', { className: 'w-24 shrink-0 truncate text-muted-foreground', children: it.name }),
                 jsx('span', { className: 'truncate font-mono', children: String(it.version) }),
                 it.state === 'behind'
                   ? jsx(Codicon, {

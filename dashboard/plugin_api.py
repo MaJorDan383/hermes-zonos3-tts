@@ -1225,12 +1225,16 @@ def _install_engine() -> str:
     bash = None
     for cand in ("bash", r"C:\Program Files\Git\bin\bash.exe",
                  r"C:\Program Files (x86)\Git\bin\bash.exe"):
-        found = subprocess.run(["where", cand], capture_output=True, text=True,
-                               timeout=10) if cand == "bash" else None
         if cand == "bash":
-            if found and found.returncode == 0 and found.stdout.strip():
-                bash = found.stdout.strip().splitlines()[0]
-            break
+            try:
+                found = subprocess.run(["where", "bash"], capture_output=True, text=True,
+                                       timeout=10)
+                if found.returncode == 0 and found.stdout.strip():
+                    bash = found.stdout.strip().splitlines()[0]
+                    break
+            except Exception:  # noqa: BLE001 - fall through to the known paths
+                pass
+            continue
         if Path(cand).is_file():
             bash = cand
             break
@@ -1289,7 +1293,11 @@ def _install_audiocpp() -> str:
     if not pick:
         return "no windows-x64-vulkan asset in the latest release"
     tmp = _cache_dir() / str(pick["name"])
+    extract_dir = _cache_dir() / "audiocpp_update"
     try:
+        import shutil as _shutil
+        if extract_dir.is_dir():
+            _shutil.rmtree(extract_dir, ignore_errors=True)
         with urllib.request.urlopen(str(pick["browser_download_url"]), timeout=120) as resp, \
                 open(tmp, "wb") as fh:
             while True:
@@ -1298,10 +1306,10 @@ def _install_audiocpp() -> str:
                     break
                 fh.write(chunk)
         with zipfile.ZipFile(tmp) as zf:
-            zf.extractall(_cache_dir() / "audiocpp_update")
+            zf.extractall(extract_dir)
     except Exception as exc:  # noqa: BLE001
         return f"download/extract failed: {exc}"
-    extracted = _cache_dir() / "audiocpp_update"
+    extracted = extract_dir
     new_exe = next(extracted.rglob("audiocpp_server.exe"), None)
     if not new_exe:
         return "archive had no audiocpp_server.exe"
